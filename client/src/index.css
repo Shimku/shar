@@ -121,3 +121,23 @@
 .animate-gentle-pulse {
   animation: gentlePulse 2.6s ease-in-out infinite;
 }
+
+.font-doto {
+  font-family: "Doto", "Plus Jakarta Sans", sans-serif;
+  font-weight: 700;
+}
+
+@keyframes gemFly {
+  0% {
+    opacity: 1;
+    transform: translate(-50%, -50%) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(120px, -220px) scale(0.4);
+  }
+}
+
+.gem-fly {
+  animation: gemFly 0.7s ease-in forwards;
+}

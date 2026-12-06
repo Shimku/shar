@@ -23,10 +23,13 @@ import {
   type BatchEraseOpInput,
   type DrawBrushSize,
   type DrawStrokeItem,
+  type LastSecretReveal,
   type LayerKey,
+  type PublicSecretTile,
 } from "@shared/strata";
 import {
   Coins,
+  Diamond,
   Hammer,
   Paintbrush,
   Sparkles,
@@ -79,6 +82,7 @@ interface RoundMeta {
   surgeRemainingMs: number;
   surgeByNickname: string | null;
   simEnabled: boolean;
+  prizeDrawStartedAt: number;
   winner: {
     nickname: string | null;
     isMe: boolean;
@@ -166,6 +170,7 @@ export default function Home() {
     surgeRemainingMs: 0,
     surgeByNickname: null,
     simEnabled: false,
+    prizeDrawStartedAt: 0,
     winner: null,
   });
   const roundRef = useRef(round);
@@ -173,6 +178,12 @@ export default function Home() {
 
   const [layerRemaining, setLayerRemaining] = useState(SHELL_LAYERS[0].cellCount);
   const [coins, setCoins] = useState(0);
+  const [gems, setGems] = useState(0);
+  const [secretReveal, setSecretReveal] = useState<LastSecretReveal | null>(null);
+  const [gemFlyKey, setGemFlyKey] = useState(0);
+  const secretsRef = useRef<PublicSecretTile[]>([]);
+  const hiddenSecretsRef = useRef<Set<number>>(new Set());
+  const lastRevealAtRef = useRef(0);
   const [myTaps, setMyTaps] = useState(0);
   const [chiselCharges, setChiselCharges] = useState(0);
   const [shockwaveCharges, setShockwaveCharges] = useState(0);
@@ -301,6 +312,17 @@ export default function Home() {
     }
   }, []);
 
+  const stampsWithSecrets = useCallback((): ActiveStampInfo[] => {
+    const extra: ActiveStampInfo[] = secretsRef.current.map((s) => ({
+      id: -200000 - s.cellIndex,
+      cellIndex: s.cellIndex,
+      layerIndex: s.layerIndex,
+      nickname: s.finderNickname || "Secret",
+      imageUrl: s.memeUrl,
+    }));
+    return [...activeStampsRef.current, ...extra];
+  }, []);
+
   const rebuildStrokesByCell = useCallback(() => {
     const map = new Map<number, DrawStrokeItem[]>();
     strokeByIdRef.current.forEach((s) => {
@@ -355,6 +377,19 @@ export default function Home() {
       if (Array.isArray(data.activeStamps)) {
         activeStampsRef.current = data.activeStamps as ActiveStampInfo[];
       }
+      if (Array.isArray(data.secrets)) {
+        secretsRef.current = data.secrets as PublicSecretTile[];
+      }
+      if (Array.isArray(data.hiddenSecretCells)) {
+        hiddenSecretsRef.current = new Set(data.hiddenSecretCells as number[]);
+      }
+      const reveal = data.lastSecretReveal as LastSecretReveal | null | undefined;
+      if (reveal && reveal.at > lastRevealAtRef.current) {
+        lastRevealAtRef.current = reveal.at;
+        setSecretReveal(reveal);
+        soundEngine.playUiEvent("secret_reveal");
+        window.setTimeout(() => setSecretReveal(null), 2000);
+      }
 
       // Layer collapse feedback
       if (
@@ -405,7 +440,7 @@ export default function Home() {
           srvRound.coreHp,
           srvRound.coreMaxHp,
           true,
-          activeStampsRef.current,
+          stampsWithSecrets(),
           ignoreLocalSet
         );
         if (strokesDirty) {
@@ -426,6 +461,15 @@ export default function Home() {
         if (noPending) {
           setMyTaps(data.player.taps);
           setCoins(data.player.coins);
+          if (typeof data.player.gems === "number") {
+            setGems((prev) => {
+              if (data.player.gems > prev) {
+                setGemFlyKey((k) => k + 1);
+                soundEngine.playUiEvent("gem_collected");
+              }
+              return data.player.gems;
+            });
+          }
           localComboRef.current = data.player.combo;
           setChiselCharges(data.player.chiselCharges ?? 0);
           setShockwaveCharges(data.player.shockwaveCharges ?? 0);
@@ -450,7 +494,7 @@ export default function Home() {
         sphereRef.current?.triggerShockwave(data.shockwaveCells[0]);
       }
     },
-    [offlinePractice, prefs.hapticsEnabled, pushToast, rebuildStrokesByCell, refreshLayerRemaining]
+    [offlinePractice, prefs.hapticsEnabled, pushToast, rebuildStrokesByCell, refreshLayerRemaining, stampsWithSecrets]
   );
 
   // Flush queued batches (idempotent, persisted in localStorage)
@@ -657,7 +701,7 @@ export default function Home() {
         pushToast(data.error || "Not enough coins");
         return;
       }
-      soundEngine.playUiEvent("powerup_buy");
+      soundEngine.playUiEvent("refuel_success");
       setCoins(data.coins);
       inkTankRef.current = data.paintTank ?? INK_TANK_MAX;
       setInkTank(inkTankRef.current);
@@ -796,6 +840,16 @@ export default function Home() {
         return;
       }
 
+      if (cellIndex < TOTAL_SHELL_CELLS) {
+        const tappedLayer = getLayerForCell(cellIndex);
+        if (tappedLayer.index !== curRound.currentLayer) {
+          soundEngine.playUiEvent("locked_tap");
+          sphereRef.current?.triggerTapImpact(cellIndex, tappedLayer.index);
+          triggerHaptic(6, prefs.hapticsEnabled);
+          return;
+        }
+      }
+
       const now = Date.now();
       localRateTimesRef.current = localRateTimesRef.current.filter((t) => now - t < 1000);
       if (localRateTimesRef.current.length >= MAX_TAPS_PER_SECOND) return;
@@ -825,11 +879,11 @@ export default function Home() {
 
       if (useChisel) {
         setChiselCharges((c) => Math.max(0, c - 1));
-        soundEngine.playUiEvent("chisel_activate");
+        soundEngine.playUiEvent("sweep_activate");
       } else if (useShockwave) {
         setShockwaveCharges((c) => Math.max(0, c - 1));
         setArmedTool(null); // one use -> disarm immediately
-        soundEngine.playUiEvent("shockwave_hit");
+        soundEngine.playUiEvent("blast_hit");
       }
 
       if (cellIndex === CORE_CELL_INDEX && curRound.currentLayer === 5) {
@@ -854,6 +908,19 @@ export default function Home() {
         let anyBroke = false;
         for (const cIdx of targetCells) {
           recentLocalCellsRef.current.set(cIdx, now);
+          const isHiddenSecret = hiddenSecretsRef.current.has(cIdx);
+          const knownSecret = secretsRef.current.find((s) => s.cellIndex === cIdx);
+          if (isHiddenSecret && !instantBreak) {
+            hiddenSecretsRef.current.delete(cIdx);
+            soundEngine.playUiEvent("secret_reveal");
+            sphereRef.current?.triggerTapImpact(cIdx, lDef.index);
+            continue;
+          }
+          if (knownSecret && !instantBreak && knownSecret.extraHits + 1 < 3) {
+            knownSecret.extraHits += 1;
+            sphereRef.current?.triggerTapImpact(cIdx, lDef.index);
+            continue;
+          }
           const nextHp = instantBreak ? 0 : Math.max(0, cellHpRef.current[cIdx] - 1);
           cellHpRef.current[cIdx] = nextHp;
           if (nextHp === 0) {
@@ -881,7 +948,7 @@ export default function Home() {
           curRound.coreHp,
           curRound.coreMaxHp,
           false,
-          activeStampsRef.current
+          stampsWithSecrets()
         );
         refreshLayerRemaining(cellHpRef.current, nextLayer, curRound.coreHp);
       }
@@ -901,6 +968,7 @@ export default function Home() {
       pushToast,
       refreshLayerRemaining,
       shockwaveCharges,
+      stampsWithSecrets,
     ]
   );
 
@@ -983,6 +1051,13 @@ export default function Home() {
               <Coins className="w-3.5 h-3.5" />
               {coins}
             </button>
+            <div
+              className="min-h-[40px] px-2.5 rounded-full strata-glass flex items-center gap-1 text-xs font-medium text-white tabular-nums"
+              aria-label="Gems"
+            >
+              <Diamond className="w-3.5 h-3.5 text-[#D71921]" />
+              {gems}
+            </div>
 
             <button
               type="button"
@@ -1051,6 +1126,26 @@ export default function Home() {
         )}
 
         {/* Floating Toast */}
+        {secretReveal && (
+          <div className="pointer-events-none absolute inset-0 z-30 flex flex-col items-center justify-center gap-3 bg-black/55">
+            <img
+              src={secretReveal.memeUrl}
+              alt=""
+              className="w-40 h-40 object-cover rounded-2xl border border-white"
+            />
+            <p className="text-sm text-white">{secretReveal.finderNickname} found a secret</p>
+          </div>
+        )}
+
+        {gemFlyKey > 0 && (
+          <div
+            key={gemFlyKey}
+            className="pointer-events-none absolute left-1/2 top-1/2 z-30 gem-fly"
+          >
+            <Diamond className="w-8 h-8 text-[#D71921]" />
+          </div>
+        )}
+
         {toastText && (
           <div className="pointer-events-none absolute top-3 inset-x-0 z-20 flex justify-center px-4">
             <div className="rounded-full bg-white text-slate-950 px-3.5 py-1.5 text-xs font-medium shadow-lg">
@@ -1279,6 +1374,8 @@ export default function Home() {
         winner={round.winner}
         prizeText={round.prizeText}
         myTaps={myTaps}
+        myGems={gems}
+        prizeDrawStartedAt={round.prizeDrawStartedAt}
         deviceId={deviceId}
         onChoiceSaved={(choice) =>
           setRound((r) =>

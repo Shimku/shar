@@ -3,11 +3,13 @@ import type { Express, NextFunction, Request, Response } from "express";
 import { SOUND_SLOT_MAP, normalizeSoundSlotKey, type PowerUpDef } from "../shared/strata";
 import { storageGetSignedUrl, storagePutPublic } from "./storage";
 import {
+  addHostMeme,
   addSoundVariant,
   buyPowerUp,
   claimKindLink,
   createHostToken,
   createKindLink,
+  deleteHostMeme,
   deleteSlotSoundVariants,
   deleteSoundVariant,
   exportRoundSummaryCsv,
@@ -20,12 +22,14 @@ import {
   hostCreateNewRound,
   hostForceNextLayer,
   hostMarkPrizeDelivered,
+  hostStartPrizeDraw,
   hostModeratePlayer,
   hostResetSphere,
   hostSetRoundStatus,
   hostSetSimConfig,
   hostUpdateCopy,
   hostWipeGraffiti,
+  listHostMemes,
   listPublicPlayers,
   listSoundSlotsPayload,
   processBatch,
@@ -514,6 +518,71 @@ export function registerStrataRoutes(app: Express) {
     withLatencyTracking(async (_req, res) => {
       const out = await hostMarkPrizeDelivered();
       res.json(out);
+    })
+  );
+
+  app.post(
+    "/api/strata/host/prize-draw",
+    requireHost,
+    withLatencyTracking(async (_req, res) => {
+      const out = await hostStartPrizeDraw();
+      res.status(out.ok ? 200 : 400).json(out);
+    })
+  );
+
+  app.get(
+    "/api/strata/host/memes",
+    requireHost,
+    withLatencyTracking(async (_req, res) => {
+      const out = await listHostMemes();
+      res.set("Cache-Control", "no-store").json(out);
+    })
+  );
+
+  app.post(
+    "/api/strata/host/memes",
+    requireHost,
+    withLatencyTracking(async (req, res) => {
+      const { dataBase64, fileName, mimeType } = req.body || {};
+      if (typeof dataBase64 !== "string" || !dataBase64) {
+        res.status(400).json({ ok: false, error: "Image data required." });
+        return;
+      }
+      const cleanMime = typeof mimeType === "string" ? mimeType.toLowerCase() : "image/png";
+      if (!/^image\/(png|jpeg|jpg|webp|gif|svg\+xml)$/i.test(cleanMime)) {
+        res.status(400).json({ ok: false, error: "Upload a PNG, JPEG, WebP or SVG." });
+        return;
+      }
+      const rawB64 = dataBase64.includes(",") ? dataBase64.split(",")[1] : dataBase64;
+      const buffer = Buffer.from(rawB64, "base64");
+      if (buffer.length === 0 || buffer.length > 900 * 1024) {
+        res.status(400).json({ ok: false, error: "File must be under 900 KB." });
+        return;
+      }
+      const dataUrl = dataBase64.startsWith("data:")
+        ? dataBase64
+        : `data:${cleanMime};base64,${rawB64}`;
+      const out = await addHostMeme({
+        dataUrl,
+        fileName: typeof fileName === "string" ? fileName : "meme.png",
+        mimeType: cleanMime,
+        sizeBytes: buffer.length,
+      });
+      res.json(out);
+    })
+  );
+
+  app.delete(
+    "/api/strata/host/memes/:id",
+    requireHost,
+    withLatencyTracking(async (req, res) => {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id)) {
+        res.status(400).json({ ok: false, error: "Invalid meme id." });
+        return;
+      }
+      const out = await deleteHostMeme(id);
+      res.status(out.ok ? 200 : 400).json(out);
     })
   );
 

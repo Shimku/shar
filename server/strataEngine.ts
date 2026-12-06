@@ -7,6 +7,7 @@ import {
   strataEvents,
   strataKindClaims,
   strataKindLinks,
+  strataMemes,
   strataMetrics,
   strataOddAttempts,
   strataPlayers,
@@ -36,9 +37,18 @@ import {
   SHAR_LINK_REWARD_COINS,
   SHELL_LAYERS,
   SHOCKWAVE_BREAK_COUNT,
+  BUNDLED_SOUND_BASE,
+  BUNDLED_SOUND_FILES,
+  DEFAULT_PRIZE_TEXT,
+  PLACEHOLDER_MEME_URLS,
+  SECRET_BREAK_TAPS,
   SOUND_SLOT_DEFS,
   SOUND_SLOT_MAP,
   SPONSOR_MATCH_LABEL,
+  hiddenSecretCells,
+  pickSecretTiles,
+  pickWeightedWinner,
+  publicSecretsFrom,
   STAMP_COIN_COST,
   SURGE_DURATION_MS,
   TAPS_PER_COIN,
@@ -63,8 +73,10 @@ import {
   type BatchEraseOpInput,
   type DrawBrushSize,
   type DrawStrokeItem,
+  type LastSecretReveal,
   type MiniGameType,
   type PowerUpDef,
+  type SecretTileState,
 } from "../shared/strata";
 import { getDb } from "./db";
 import { paymentAdapter } from "./paymentAdapter";
@@ -107,6 +119,90 @@ function parseJsonSafe<T>(raw: string | null | undefined, fallback: T): T {
   }
 }
 
+function parseSecrets(raw: string | null | undefined): SecretTileState[] {
+  return parseJsonSafe<SecretTileState[]>(raw, []);
+}
+
+function parseLastReveal(raw: string | null | undefined): LastSecretReveal | null {
+  return parseJsonSafe<LastSecretReveal | null>(raw, null);
+}
+
+async function listMemePoolUrls(db: Awaited<ReturnType<typeof requireDb>>): Promise<string[]> {
+  try {
+    const rows = await db
+      .select({ publicUrl: strataMemes.publicUrl })
+      .from(strataMemes)
+      .orderBy(asc(strataMemes.id));
+    const urls = rows.map((r) => r.publicUrl).filter(Boolean);
+    return urls.length > 0 ? urls : [...PLACEHOLDER_MEME_URLS];
+  } catch {
+    return [...PLACEHOLDER_MEME_URLS];
+  }
+}
+
+async function ensureSecretsOnRound(
+  db: Awaited<ReturnType<typeof requireDb>>,
+  round: StrataRound
+): Promise<SecretTileState[]> {
+  const existing = parseSecrets(round.secretsJson);
+  if (existing.length > 0) return existing;
+  const urls = await listMemePoolUrls(db);
+  const secrets = pickSecretTiles(urls);
+  try {
+    await db
+      .update(strataRounds)
+      .set({ secretsJson: JSON.stringify(secrets) })
+      .where(eq(strataRounds.id, round.id));
+  } catch {
+    // Column may not exist until migration; keep in-memory for this request.
+  }
+  return secrets;
+}
+
+function applySecretTap(
+  secret: SecretTileState,
+  player: { deviceId: string; nickname: string },
+  instantBreak: boolean,
+  now: number
+): { skipHp: boolean; gem: boolean; revealedNow: boolean; lastReveal: LastSecretReveal | null } {
+  if (secret.broken) return { skipHp: false, gem: false, revealedNow: false, lastReveal: null };
+
+  if (!secret.revealed) {
+    secret.revealed = true;
+    secret.finderDeviceId = player.deviceId;
+    secret.finderNickname = player.nickname;
+    const lastReveal: LastSecretReveal = {
+      cellIndex: secret.cellIndex,
+      memeUrl: secret.memeUrl,
+      finderNickname: player.nickname,
+      at: now,
+    };
+    if (!instantBreak) {
+      return { skipHp: true, gem: false, revealedNow: true, lastReveal };
+    }
+    secret.extraHits = SECRET_BREAK_TAPS;
+    secret.broken = true;
+    secret.breakerDeviceId = player.deviceId;
+    secret.breakerNickname = player.nickname;
+    return { skipHp: false, gem: true, revealedNow: true, lastReveal };
+  }
+
+  secret.extraHits += 1;
+  if (instantBreak || secret.extraHits >= SECRET_BREAK_TAPS) {
+    secret.broken = true;
+    secret.breakerDeviceId = player.deviceId;
+    secret.breakerNickname = player.nickname;
+    return { skipHp: false, gem: true, revealedNow: false, lastReveal: null };
+  }
+  return { skipHp: true, gem: false, revealedNow: false, lastReveal: null };
+}
+
+function selectPrizeWinnerFromRows(
+  rows: { deviceId: string; nickname: string; gems: number; taps: number; isSim: boolean }[]
+) {
+  return pickWeightedWinner(rows);
+}
+
 export async function recordMetricLatency(latencyMs: number): Promise<void> {
   try {
     if (latencyMs < 500 && Math.random() > 0.2) return;
@@ -146,6 +242,8 @@ export async function ensureCurrentRound(): Promise<StrataRound> {
   const bal = computeDemoDefaultBalance();
   const cellHp = createInitialCellHp(bal.layerMaxHp);
   const graffiti = createEmptyGraffiti();
+  const memeUrls = await listMemePoolUrls(db);
+  const secrets = pickSecretTiles(memeUrls);
 
   const [inserted] = await db
     .insert(strataRounds)
@@ -163,8 +261,10 @@ export async function ensureCurrentRound(): Promise<StrataRound> {
       coreMaxHp: bal.coreMaxHp,
       graffitiB64: uint8ToBase64(graffiti),
       graffitiOwnersJson: "{}",
-      prizeText: "Host prize",
+      prizeText: DEFAULT_PRIZE_TEXT,
       charityName: "Charity",
+      secretsJson: JSON.stringify(secrets),
+      prizeDrawStartedAt: 0,
     })
     .$returningId();
 
@@ -370,6 +470,10 @@ export async function maybeTickSimulatedCrowd(roundId: number): Promise<void> {
     let winnerNickname = round.winnerNickname;
     let claimCode = round.claimCode;
     let completedAt = round.completedAt;
+    let prizeDrawStartedAt = Number(round.prizeDrawStartedAt || 0);
+    const secrets = parseSecrets(round.secretsJson);
+    const secretByCell = new Map(secrets.map((s) => [s.cellIndex, s]));
+    let simGems = 0;
 
     const activeSimIdx = Math.floor(Math.random() * simCount) + 1;
     const simDeviceId = `sim_bot_${activeSimIdx}`;
@@ -418,6 +522,17 @@ export async function maybeTickSimulatedCrowd(roundId: number): Promise<void> {
           continue;
         }
         const target = alive[Math.floor(Math.random() * alive.length)];
+        const secret = secretByCell.get(target);
+        if (secret && !secret.broken) {
+          const hit = applySecretTap(
+            secret,
+            { deviceId: simDeviceId, nickname: simName },
+            surgeActive,
+            now
+          );
+          if (hit.gem) simGems += 1;
+          if (hit.skipHp) continue;
+        }
         const nextHp = surgeActive ? 0 : Math.max(0, cellHp[target] - 1);
         cellHp[target] = nextHp;
         hpChangesMap.set(target, nextHp);
@@ -445,9 +560,6 @@ export async function maybeTickSimulatedCrowd(roundId: number): Promise<void> {
         if (coreHp === 0) {
           status = "completed";
           currentLayer = 6;
-          winnerDeviceId = simDeviceId;
-          winnerNickname = simName;
-          claimCode = generateClaimCode();
           completedAt = new Date();
           await tx.insert(strataEvents).values({
             roundId: round.id,
@@ -457,6 +569,32 @@ export async function maybeTickSimulatedCrowd(roundId: number): Promise<void> {
           });
           break;
         }
+      }
+    }
+
+    if (status === "completed" && prizeDrawStartedAt === 0) {
+      const ticketRows = await tx
+        .select({
+          deviceId: strataPlayers.deviceId,
+          nickname: strataPlayers.nickname,
+          gems: strataPlayers.gems,
+          taps: strataPlayers.taps,
+          isSim: strataPlayers.isSim,
+        })
+        .from(strataPlayers)
+        .where(and(eq(strataPlayers.roundId, round.id), eq(strataPlayers.isRemoved, false)));
+      const picked = selectPrizeWinnerFromRows(ticketRows);
+      if (picked) {
+        winnerDeviceId = picked.deviceId;
+        winnerNickname = picked.nickname;
+        claimCode = generateClaimCode();
+        prizeDrawStartedAt = now;
+        await tx.insert(strataEvents).values({
+          roundId: round.id,
+          kind: "prize_winner",
+          message: `${picked.nickname} won the prize`,
+          actorNickname: picked.nickname,
+        });
       }
     }
 
@@ -491,6 +629,8 @@ export async function maybeTickSimulatedCrowd(roundId: number): Promise<void> {
         completedAt,
         simLastTickAt: now,
         totalTaps: round.totalTaps + appliedTaps,
+        secretsJson: JSON.stringify(secrets),
+        prizeDrawStartedAt,
       })
       .where(eq(strataRounds.id, round.id));
 
@@ -505,6 +645,7 @@ export async function maybeTickSimulatedCrowd(roundId: number): Promise<void> {
       .update(strataPlayers)
       .set({
         taps: sql`${strataPlayers.taps} + ${appliedTaps}`,
+        gems: sql`${strataPlayers.gems} + ${simGems}`,
         lastSeenAt: now,
       })
       .where(eq(strataPlayers.id, simPlayerId));
@@ -693,6 +834,7 @@ export async function getGameState(opts: {
     bestCombo: number;
     chiselCharges: number;
     shockwaveCharges: number;
+    gems: number;
     paintTank: number;
     paintTankMax: number;
     paintNextRefillInMs: number;
@@ -734,6 +876,7 @@ export async function getGameState(opts: {
       bestCombo: player.bestCombo,
       chiselCharges: player.chiselCharges,
       shockwaveCharges: player.shockwaveCharges,
+      gems: player.gems ?? 0,
       paintTank: tankState.tank,
       paintTankMax: INK_TANK_MAX,
       paintNextRefillInMs: tankState.nextRefillInMs,
@@ -748,6 +891,8 @@ export async function getGameState(opts: {
     getActiveStampsForRound(round.id, round.cellHpB64),
   ]);
   const surgeRemainingMs = Math.max(0, Number(round.surgeEndsAt || 0) - now);
+  const secrets = await ensureSecretsOnRound(db, round);
+  const lastSecretReveal = parseLastReveal(round.lastSecretRevealJson);
 
   const base = {
     serverTime: now,
@@ -760,14 +905,15 @@ export async function getGameState(opts: {
       coreHp: round.coreHp,
       coreMaxHp: round.coreMaxHp,
       autoBalanceFactor: round.autoBalanceFactor,
-      prizeText: round.prizeText,
+      prizeText: round.prizeText || DEFAULT_PRIZE_TEXT,
       charityName: round.charityName,
       surgeRemainingMs,
       surgeByNickname: surgeRemainingMs > 0 ? round.surgeByNickname : null,
       simEnabled: round.simEnabled,
       totalTaps: round.totalTaps,
+      prizeDrawStartedAt: Number(round.prizeDrawStartedAt || 0),
       winner:
-        round.status === "completed"
+        round.winnerNickname
           ? {
               nickname: round.winnerNickname,
               isMe: Boolean(opts.deviceId && round.winnerDeviceId === opts.deviceId),
@@ -775,9 +921,13 @@ export async function getGameState(opts: {
                 opts.deviceId && round.winnerDeviceId === opts.deviceId ? round.claimCode : null,
               prizeChoice: round.prizeChoice,
               prizeDelivered: round.prizeDelivered,
+              gems: playerData?.gems ?? 0,
             }
           : null,
     },
+    secrets: publicSecretsFrom(secrets),
+    hiddenSecretCells: hiddenSecretCells(secrets),
+    lastSecretReveal,
     sync,
     activeStamps,
     charityTotalPence,
@@ -984,6 +1134,11 @@ export async function processBatch(input: ProcessBatchInput) {
     let pRateCount = player.rateWindowTaps;
     let pChisel = player.chiselCharges;
     let pShockwave = player.shockwaveCharges;
+    let pGems = player.gems ?? 0;
+    const secrets = parseSecrets(round.secretsJson);
+    const secretByCell = new Map(secrets.map((s) => [s.cellIndex, s]));
+    let lastSecretReveal = parseLastReveal(round.lastSecretRevealJson);
+    let prizeDrawStartedAt = Number(round.prizeDrawStartedAt || 0);
     const refilledTank = computeRefilledPaintTank(
       player.paintTank,
       Number(player.paintTankUpdatedAt || 0),
@@ -1068,6 +1223,39 @@ export async function processBatch(input: ProcessBatchInput) {
 
           for (const cIdx of targetCells) {
             if (cellHp[cIdx] <= 0) continue;
+            const secret = secretByCell.get(cIdx);
+            if (secret && !secret.broken) {
+              const hit = applySecretTap(
+                secret,
+                { deviceId: player.deviceId, nickname: player.nickname },
+                instantBreak,
+                now
+              );
+              if (hit.revealedNow && hit.lastReveal) {
+                lastSecretReveal = hit.lastReveal;
+                immediateToasts.push("Secret tile");
+                await tx.insert(strataEvents).values({
+                  roundId: round.id,
+                  kind: "secret_reveal",
+                  message: `${player.nickname} found a secret`,
+                  actorNickname: player.nickname,
+                });
+              }
+              if (hit.gem) {
+                pGems += 1;
+                immediateToasts.push("Gem collected");
+                await tx.insert(strataEvents).values({
+                  roundId: round.id,
+                  kind: "gem_collected",
+                  message: `${player.nickname} found a gem`,
+                  actorNickname: player.nickname,
+                });
+              }
+              if (hit.skipHp) {
+                stateMutated = true;
+                continue;
+              }
+            }
             const nextHp = instantBreak ? 0 : Math.max(0, cellHp[cIdx] - 1);
             cellHp[cIdx] = nextHp;
             hpChangesMap.set(cIdx, nextHp);
@@ -1118,9 +1306,6 @@ export async function processBatch(input: ProcessBatchInput) {
         if (coreHp === 0 && status === "active") {
           status = "completed";
           currentLayer = 6;
-          winnerDeviceId = player.deviceId;
-          winnerNickname = player.nickname;
-          claimCode = generateClaimCode();
           completedAt = new Date();
           await tx.insert(strataEvents).values({
             roundId: round.id,
@@ -1130,6 +1315,44 @@ export async function processBatch(input: ProcessBatchInput) {
           });
         }
       }
+    }
+
+    if (status === "completed" && prizeDrawStartedAt === 0) {
+      const ticketRows = await tx
+        .select({
+          deviceId: strataPlayers.deviceId,
+          nickname: strataPlayers.nickname,
+          gems: strataPlayers.gems,
+          taps: strataPlayers.taps,
+          isSim: strataPlayers.isSim,
+        })
+        .from(strataPlayers)
+        .where(and(eq(strataPlayers.roundId, round.id), eq(strataPlayers.isRemoved, false)));
+      const selfRow = {
+        deviceId: player.deviceId,
+        nickname: player.nickname,
+        gems: pGems,
+        taps: pTaps,
+        isSim: player.isSim,
+      };
+      const merged = ticketRows.map((r) =>
+        r.deviceId === player.deviceId ? selfRow : r
+      );
+      if (!merged.some((r) => r.deviceId === player.deviceId)) merged.push(selfRow);
+      const picked = selectPrizeWinnerFromRows(merged);
+      if (picked) {
+        winnerDeviceId = picked.deviceId;
+        winnerNickname = picked.nickname;
+        claimCode = generateClaimCode();
+        prizeDrawStartedAt = now;
+        await tx.insert(strataEvents).values({
+          roundId: round.id,
+          kind: "prize_winner",
+          message: `${picked.nickname} won the prize`,
+          actorNickname: picked.nickname,
+        });
+      }
+      stateMutated = true;
     }
 
     const nextVersionCandidate = round.version + 1;
@@ -1279,6 +1502,9 @@ export async function processBatch(input: ProcessBatchInput) {
           claimCode,
           completedAt,
           totalTaps,
+          secretsJson: JSON.stringify(secrets),
+          prizeDrawStartedAt,
+          lastSecretRevealJson: lastSecretReveal ? JSON.stringify(lastSecretReveal) : null,
         })
         .where(eq(strataRounds.id, round.id));
 
@@ -1317,6 +1543,7 @@ export async function processBatch(input: ProcessBatchInput) {
         rateWindowTaps: pRateCount,
         chiselCharges: pChisel,
         shockwaveCharges: pShockwave,
+        gems: pGems,
         paintTank: pPaintTank,
         paintTankUpdatedAt: pPaintTankUpdatedAt,
         pendingToastsJson: "[]",
@@ -1339,6 +1566,9 @@ export async function processBatch(input: ProcessBatchInput) {
       claimCode,
       completedAt,
       totalTaps,
+      secretsJson: JSON.stringify(secrets),
+      prizeDrawStartedAt,
+      lastSecretRevealJson: lastSecretReveal ? JSON.stringify(lastSecretReveal) : null,
     };
 
     const updatedPlayer: StrataPlayer = {
@@ -1352,6 +1582,7 @@ export async function processBatch(input: ProcessBatchInput) {
       lastTapAt: pLastTapAt,
       chiselCharges: pChisel,
       shockwaveCharges: pShockwave,
+      gems: pGems,
       paintTank: pPaintTank,
       paintTankUpdatedAt: pPaintTankUpdatedAt,
     };
@@ -1395,14 +1626,15 @@ export async function processBatch(input: ProcessBatchInput) {
       coreHp: result.round.coreHp,
       coreMaxHp: result.round.coreMaxHp,
       autoBalanceFactor: result.round.autoBalanceFactor,
-      prizeText: result.round.prizeText,
+      prizeText: result.round.prizeText || DEFAULT_PRIZE_TEXT,
       charityName: result.round.charityName,
+      prizeDrawStartedAt: Number(result.round.prizeDrawStartedAt || 0),
       surgeRemainingMs,
       surgeByNickname: surgeRemainingMs > 0 ? result.round.surgeByNickname : null,
       simEnabled: result.round.simEnabled,
       totalTaps: result.round.totalTaps,
       winner:
-        result.round.status === "completed"
+        result.round.winnerNickname
           ? {
               nickname: result.round.winnerNickname,
               isMe: result.round.winnerDeviceId === input.deviceId,
@@ -1410,9 +1642,13 @@ export async function processBatch(input: ProcessBatchInput) {
                 result.round.winnerDeviceId === input.deviceId ? result.round.claimCode : null,
               prizeChoice: result.round.prizeChoice,
               prizeDelivered: result.round.prizeDelivered,
+              gems: result.player.gems ?? 0,
             }
           : null,
     },
+    secrets: publicSecretsFrom(parseSecrets(result.round.secretsJson)),
+    hiddenSecretCells: hiddenSecretCells(parseSecrets(result.round.secretsJson)),
+    lastSecretReveal: parseLastReveal(result.round.lastSecretRevealJson),
     sync,
     activeStamps,
     charityTotalPence,
@@ -1425,6 +1661,7 @@ export async function processBatch(input: ProcessBatchInput) {
       bestCombo: result.player.bestCombo,
       chiselCharges: result.player.chiselCharges,
       shockwaveCharges: result.player.shockwaveCharges,
+      gems: result.player.gems ?? 0,
       paintTank: tankAfter.tank,
       paintTankMax: INK_TANK_MAX,
       paintNextRefillInMs: tankAfter.nextRefillInMs,
@@ -2363,6 +2600,9 @@ export async function hostCreateNewRound(opts: {
 
   const cellHp = createInitialCellHp(bal.layerMaxHp);
   const graffiti = createEmptyGraffiti();
+  const memeUrls = await listMemePoolUrls(db);
+  const secrets = pickSecretTiles(memeUrls);
+  const prizeText = (opts.prizeText ?? prev.prizeText ?? DEFAULT_PRIZE_TEXT).slice(0, 240);
 
   await db
     .update(strataRounds)
@@ -2385,8 +2625,10 @@ export async function hostCreateNewRound(opts: {
       coreMaxHp: bal.coreMaxHp,
       graffitiB64: uint8ToBase64(graffiti),
       graffitiOwnersJson: "{}",
-      prizeText: (opts.prizeText ?? prev.prizeText).slice(0, 240),
+      prizeText,
       charityName: (opts.charityName ?? prev.charityName).slice(0, 160),
+      secretsJson: JSON.stringify(secrets),
+      prizeDrawStartedAt: 0,
     })
     .$returningId();
 
@@ -2709,6 +2951,7 @@ export async function getHostDashboard() {
       nickname: strataPlayers.nickname,
       taps: strataPlayers.taps,
       coins: strataPlayers.coins,
+      gems: strataPlayers.gems,
       isSim: strataPlayers.isSim,
       isRemoved: strataPlayers.isRemoved,
       lastSeenAt: strataPlayers.lastSeenAt,
@@ -2754,8 +2997,9 @@ export async function getHostDashboard() {
       layerMaxHp: parseJsonSafe<number[]>(round.layerMaxHpJson, [1, 2, 3, 4, 5]),
       coreHp: round.coreHp,
       coreMaxHp: round.coreMaxHp,
-      prizeText: round.prizeText,
+      prizeText: round.prizeText || DEFAULT_PRIZE_TEXT,
       charityName: round.charityName,
+      prizeDrawStartedAt: Number(round.prizeDrawStartedAt || 0),
       winnerNickname: round.winnerNickname,
       claimCode: round.claimCode,
       prizeChoice: round.prizeChoice,
@@ -2908,10 +3152,16 @@ export interface SoundVariantRecord {
   sizeBytes: number;
 }
 
+export interface BundledSoundFile {
+  fileName: string;
+  audioUrl: string;
+}
+
 export interface SoundSlotPayload {
   slotKey: string;
   volume: number;
   variants: SoundVariantRecord[];
+  bundled: BundledSoundFile[];
 }
 
 export async function listSoundSlotsPayload(): Promise<Record<string, SoundSlotPayload>> {
@@ -2928,17 +3178,31 @@ export async function listSoundSlotsPayload(): Promise<Record<string, SoundSlotP
 
   const slots: Record<string, SoundSlotPayload> = {};
   for (const def of SOUND_SLOT_DEFS) {
+    const bundledFiles = BUNDLED_SOUND_FILES[def.key] ?? [];
     slots[def.key] = {
       slotKey: def.key,
       volume: volMap.get(def.key) ?? 1,
       variants: [],
+      bundled: bundledFiles.map((fileName) => ({
+        fileName,
+        audioUrl: `${BUNDLED_SOUND_BASE}/${fileName}`,
+      })),
     };
   }
 
   for (const v of variants) {
     const key = normalizeSoundSlotKey(v.slotKey);
     if (!slots[key]) {
-      slots[key] = { slotKey: key, volume: volMap.get(key) ?? 1, variants: [] };
+      const bundledFiles = BUNDLED_SOUND_FILES[key] ?? [];
+      slots[key] = {
+        slotKey: key,
+        volume: volMap.get(key) ?? 1,
+        variants: [],
+        bundled: bundledFiles.map((fileName) => ({
+          fileName,
+          audioUrl: `${BUNDLED_SOUND_BASE}/${fileName}`,
+        })),
+      };
     }
     slots[key].variants.push({
       id: v.id,
@@ -3018,4 +3282,120 @@ export async function setSoundSlotVolume(slotKey: string, volume: number) {
     .values({ slotKey: normKey, volume: clamped })
     .onDuplicateKeyUpdate({ set: { volume: clamped } });
   return { ok: true, slotKey: normKey, volume: clamped };
+}
+
+export async function hostStartPrizeDraw() {
+  const db = await requireDb();
+  const current = await ensureCurrentRound();
+  return db.transaction(async (tx) => {
+    const [round] = await tx
+      .select()
+      .from(strataRounds)
+      .where(eq(strataRounds.id, current.id))
+      .for("update");
+    const ticketRows = await tx
+      .select({
+        deviceId: strataPlayers.deviceId,
+        nickname: strataPlayers.nickname,
+        gems: strataPlayers.gems,
+        taps: strataPlayers.taps,
+        isSim: strataPlayers.isSim,
+      })
+      .from(strataPlayers)
+      .where(and(eq(strataPlayers.roundId, round.id), eq(strataPlayers.isRemoved, false)));
+    const picked = selectPrizeWinnerFromRows(ticketRows);
+    if (!picked) {
+      return { ok: false, error: "No tickets yet." };
+    }
+    const now = Date.now();
+    const claimCode = generateClaimCode();
+    await tx
+      .update(strataRounds)
+      .set({
+        winnerDeviceId: picked.deviceId,
+        winnerNickname: picked.nickname,
+        claimCode,
+        prizeDrawStartedAt: now,
+        prizeDelivered: false,
+        prizeChoice: null,
+      })
+      .where(eq(strataRounds.id, round.id));
+    await tx.insert(strataEvents).values({
+      roundId: round.id,
+      kind: "prize_draw",
+      message: "Prize draw started",
+      actorNickname: "Host",
+    });
+    await tx.insert(strataEvents).values({
+      roundId: round.id,
+      kind: "prize_winner",
+      message: `${picked.nickname} won the prize`,
+      actorNickname: picked.nickname,
+    });
+    return {
+      ok: true,
+      winnerNickname: picked.nickname,
+      claimCode,
+      prizeDrawStartedAt: now,
+    };
+  });
+}
+
+export async function listHostMemes() {
+  const db = await requireDb();
+  let uploaded: {
+    id: number;
+    publicUrl: string;
+    fileName: string;
+    sizeBytes: number;
+  }[] = [];
+  try {
+    uploaded = await db
+      .select({
+        id: strataMemes.id,
+        publicUrl: strataMemes.publicUrl,
+        fileName: strataMemes.fileName,
+        sizeBytes: strataMemes.sizeBytes,
+      })
+      .from(strataMemes)
+      .orderBy(asc(strataMemes.id));
+  } catch {
+    uploaded = [];
+  }
+  return {
+    ok: true,
+    placeholders: PLACEHOLDER_MEME_URLS.map((url, i) => ({
+      id: -(i + 1),
+      publicUrl: url,
+      fileName: url.split("/").pop() || `placeholder-${i + 1}.svg`,
+      placeholder: true,
+    })),
+    uploaded: uploaded.map((m) => ({ ...m, placeholder: false })),
+  };
+}
+
+export async function addHostMeme(opts: {
+  dataUrl: string;
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+}) {
+  const db = await requireDb();
+  const [ins] = await db
+    .insert(strataMemes)
+    .values({
+      publicUrl: opts.dataUrl,
+      mimeType: opts.mimeType.slice(0, 64),
+      fileName: opts.fileName.slice(0, 160),
+      sizeBytes: opts.sizeBytes,
+    })
+    .$returningId();
+  return { ok: true, id: ins.id };
+}
+
+export async function deleteHostMeme(id: number) {
+  const db = await requireDb();
+  if (id <= 0) return { ok: false, error: "Cannot remove placeholders." };
+  await db.delete(strataMemes).where(eq(strataMemes.id, id));
+  return { ok: true };
 }

@@ -241,7 +241,7 @@ export function WorkshopSheet({
         setCooldownSec(Math.ceil((data.cooldownMs || 10000) / 1000));
         onStateChanged({ coins: data.newCoins });
         if (data.won && data.coinsAwarded > 0) {
-          soundEngine.playUiEvent("workshop_success");
+          soundEngine.playUiEvent("refuel_success");
         }
       } else {
         setGamePhase("idle");

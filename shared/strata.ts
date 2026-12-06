@@ -343,15 +343,20 @@ export const SOUND_SLOT_DEFS: readonly SoundSlotDef[] = [
   ]),
   { key: "paint_dab", label: "Draw brush", group: "Draw & Stamp", isLoop: true, builtinCount: 3 },
   { key: "stamp_placed", label: "Stamp placed", group: "Draw & Stamp", isLoop: false, builtinCount: 3 },
-  { key: "chisel_activate", label: "Chisel break", group: "Tools & Events", isLoop: false, builtinCount: 3 },
-  { key: "shockwave_hit", label: "Shockwave", group: "Tools & Events", isLoop: false, builtinCount: 3 },
+  { key: "sweep_activate", label: "Sweep", group: "Tools & Events", isLoop: false, builtinCount: 3 },
+  { key: "blast_hit", label: "Blast", group: "Tools & Events", isLoop: false, builtinCount: 3 },
   { key: "surge_start", label: "Surge", group: "Tools & Events", isLoop: false, builtinCount: 2 },
   { key: "layer_revealed", label: "Layer revealed", group: "Tools & Events", isLoop: false, builtinCount: 2 },
   { key: "core_reveal", label: "Core reveal", group: "Tools & Events", isLoop: false, builtinCount: 2 },
   { key: "powerup_buy", label: "Tool bought", group: "Tools & Events", isLoop: false, builtinCount: 2 },
-  { key: "kind_link_opened", label: "Shar link", group: "Tools & Events", isLoop: false, builtinCount: 2 },
-  { key: "workshop_success", label: "Mini-game win", group: "Tools & Events", isLoop: false, builtinCount: 2 },
+  { key: "refuel_success", label: "Refuel", group: "Tools & Events", isLoop: false, builtinCount: 2 },
+  { key: "shar_link_opened", label: "Shar link", group: "Tools & Events", isLoop: false, builtinCount: 2 },
   { key: "ui_tick", label: "UI tick", group: "Tools & Events", isLoop: false, builtinCount: 3 },
+  { key: "locked_tap", label: "Locked tap", group: "Tools & Events", isLoop: false, builtinCount: 2 },
+  { key: "secret_reveal", label: "Secret reveal", group: "Secrets & Prize", isLoop: false, builtinCount: 2 },
+  { key: "gem_collected", label: "Gem collected", group: "Secrets & Prize", isLoop: false, builtinCount: 2 },
+  { key: "prize_draw", label: "Prize draw", group: "Secrets & Prize", isLoop: false, builtinCount: 2 },
+  { key: "prize_winner", label: "Prize winner", group: "Secrets & Prize", isLoop: false, builtinCount: 2 },
 ] as const;
 
 export const SOUND_SLOT_KEYS: readonly string[] = SOUND_SLOT_DEFS.map((d) => d.key);
@@ -360,18 +365,164 @@ export const SOUND_SLOT_MAP: Record<string, SoundSlotDef> = Object.fromEntries(
   SOUND_SLOT_DEFS.map((d) => [d.key, d])
 );
 
+export const SOUND_SLOT_ALIASES: Record<string, string> = {
+  chisel_activate: "sweep_activate",
+  shockwave_hit: "blast_hit",
+  kind_link_opened: "shar_link_opened",
+  workshop_success: "refuel_success",
+  graffiti_stroke: "paint_dab",
+};
+
+export const BUNDLED_SOUND_BASE = "/sounds/default";
+
+export const BUNDLED_SOUND_FILES: Record<string, readonly string[]> = {
+  glass_ambient_loop: ["glass_ambient_loop.wav"],
+  glass_collapse: ["glass_collapse.wav"],
+  ice_ambient_loop: ["ice_ambient_loop.wav"],
+  ice_collapse: ["ice_collapse.wav"],
+  stone_ambient_loop: ["stone_ambient_loop.wav"],
+  stone_collapse: ["stone_collapse.wav"],
+  metal_ambient_loop: ["metal_ambient_loop.wav"],
+  metal_collapse: ["metal_collapse.wav"],
+  crystal_ambient_loop: ["crystal_ambient_loop.wav"],
+  crystal_collapse: ["crystal_collapse.wav"],
+  paint_dab: ["paint_dab.wav"],
+  stamp_placed: ["stamp_placed.wav"],
+  sweep_activate: ["sweep_activate.wav"],
+  blast_hit: ["blast_hit.wav"],
+  surge_start: ["surge_start.wav"],
+  layer_revealed: ["layer_revealed.wav"],
+  core_reveal: ["core_reveal.wav"],
+  powerup_buy: ["powerup_buy.wav"],
+  refuel_success: ["refuel_success.wav"],
+  shar_link_opened: ["shar_link_opened.wav"],
+  ui_tick: ["ui_tick.wav"],
+};
+
+export function bundledSoundUrls(slotKey: string): string[] {
+  const files = BUNDLED_SOUND_FILES[normalizeSoundSlotKey(slotKey)] ?? [];
+  return files.map((f) => `${BUNDLED_SOUND_BASE}/${f}`);
+}
+
 /** Map legacy numbered slot keys (e.g. glass_tap_1 -> glass_tap) cleanly. */
 export function normalizeSoundSlotKey(rawKey: string): string {
+  if (SOUND_SLOT_ALIASES[rawKey]) return SOUND_SLOT_ALIASES[rawKey];
   if (SOUND_SLOT_MAP[rawKey]) return rawKey;
   const stripped = rawKey.replace(/_[123]$/, "");
+  if (SOUND_SLOT_ALIASES[stripped]) return SOUND_SLOT_ALIASES[stripped];
   if (SOUND_SLOT_MAP[stripped]) return stripped;
-  if (rawKey === "graffiti_stroke") return "paint_dab";
   return rawKey;
 }
 
 export function isLoopSoundSlot(slotKey: string): boolean {
   const norm = normalizeSoundSlotKey(slotKey);
   return Boolean(SOUND_SLOT_MAP[norm]?.isLoop);
+}
+
+export const SECRETS_PER_LAYER = 2;
+export const SECRET_BREAK_TAPS = 3;
+export const DEFAULT_PRIZE_TEXT = "a beer or anything from the Corgi Café menu";
+export const PRIZE_LINE = "Prize: a beer or anything from the Corgi Café menu";
+export const PLACEHOLDER_MEME_URLS = [
+  "/memes/placeholder-1.svg",
+  "/memes/placeholder-2.svg",
+  "/memes/placeholder-3.svg",
+  "/memes/placeholder-4.svg",
+  "/memes/placeholder-5.svg",
+  "/memes/placeholder-6.svg",
+] as const;
+
+export interface SecretTileState {
+  cellIndex: number;
+  layerIndex: number;
+  memeUrl: string;
+  revealed: boolean;
+  extraHits: number;
+  broken: boolean;
+  finderDeviceId: string | null;
+  finderNickname: string | null;
+  breakerDeviceId: string | null;
+  breakerNickname: string | null;
+}
+
+export interface PublicSecretTile {
+  cellIndex: number;
+  layerIndex: number;
+  memeUrl: string;
+  extraHits: number;
+  finderNickname: string | null;
+}
+
+export interface LastSecretReveal {
+  cellIndex: number;
+  memeUrl: string;
+  finderNickname: string;
+  at: number;
+}
+
+export function pickSecretTiles(memeUrls: string[]): SecretTileState[] {
+  const pool = memeUrls.length > 0 ? memeUrls : [...PLACEHOLDER_MEME_URLS];
+  const out: SecretTileState[] = [];
+  let memeIdx = Math.floor(Math.random() * pool.length);
+  for (const layer of SHELL_LAYERS) {
+    const chosen = new Set<number>();
+    while (chosen.size < SECRETS_PER_LAYER && chosen.size < layer.cellCount) {
+      chosen.add(layer.startIndex + Math.floor(Math.random() * layer.cellCount));
+    }
+    for (const cellIndex of chosen) {
+      out.push({
+        cellIndex,
+        layerIndex: layer.index,
+        memeUrl: pool[memeIdx % pool.length],
+        revealed: false,
+        extraHits: 0,
+        broken: false,
+        finderDeviceId: null,
+        finderNickname: null,
+        breakerDeviceId: null,
+        breakerNickname: null,
+      });
+      memeIdx += 1;
+    }
+  }
+  return out;
+}
+
+export function publicSecretsFrom(secrets: SecretTileState[]): PublicSecretTile[] {
+  return secrets
+    .filter((s) => s.revealed && !s.broken)
+    .map((s) => ({
+      cellIndex: s.cellIndex,
+      layerIndex: s.layerIndex,
+      memeUrl: s.memeUrl,
+      extraHits: s.extraHits,
+      finderNickname: s.finderNickname,
+    }));
+}
+
+export function hiddenSecretCells(secrets: SecretTileState[]): number[] {
+  return secrets.filter((s) => !s.revealed && !s.broken).map((s) => s.cellIndex);
+}
+
+export function pickWeightedWinner<T extends { gems: number; taps: number; isSim?: boolean }>(
+  players: T[]
+): T | null {
+  if (players.length === 0) return null;
+  const humans = players.filter((p) => !p.isSim);
+  const pool = humans.length > 0 ? humans : players;
+  const gemHolders = pool.filter((p) => p.gems > 0);
+  if (gemHolders.length > 0) {
+    const total = gemHolders.reduce((sum, p) => sum + p.gems, 0);
+    let roll = Math.random() * total;
+    for (const p of gemHolders) {
+      roll -= p.gems;
+      if (roll <= 0) return p;
+    }
+    return gemHolders[gemHolders.length - 1];
+  }
+  const tapped = pool.filter((p) => p.taps > 0);
+  if (tapped.length === 0) return pool[0] ?? null;
+  return tapped[Math.floor(Math.random() * tapped.length)];
 }
 
 export interface AutoBalanceResult {

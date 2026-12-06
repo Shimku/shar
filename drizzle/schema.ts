@@ -56,8 +56,11 @@ export const strataRounds = mysqlTable("strata_rounds", {
   /** JSON map of cellIndex -> owner deviceId for 20% cap & wipe-by-player */
   graffitiOwnersJson: mediumtext("graffitiOwnersJson").notNull(),
   prizeText: varchar("prizeText", { length: 240 })
-    .default("A mystery prize from the host")
+    .default("a beer or anything from the Corgi Café menu")
     .notNull(),
+  secretsJson: mediumtext("secretsJson"),
+  prizeDrawStartedAt: bigint("prizeDrawStartedAt", { mode: "number" }).default(0).notNull(),
+  lastSecretRevealJson: text("lastSecretRevealJson"),
   charityName: varchar("charityName", { length: 160 })
     .default("A charity chosen by the crowd")
     .notNull(),
@@ -94,6 +97,7 @@ export const strataPlayers = mysqlTable(
     taps: int("taps").default(0).notNull(),
     tapCoinRemainder: int("tapCoinRemainder").default(0).notNull(),
     coins: int("coins").default(0).notNull(),
+    gems: int("gems").default(0).notNull(),
     coinsEarnedTotal: int("coinsEarnedTotal").default(0).notNull(),
     combo: int("combo").default(0).notNull(),
     bestCombo: int("bestCombo").default(0).notNull(),
@@ -420,3 +424,17 @@ export const strataSoundSettings = mysqlTable("strata_sound_settings", {
   volume: double("volume").default(1).notNull(),
   updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
 });
+
+/**
+ * Host-uploaded meme pool for secret tiles (placeholders live in /memes).
+ */
+export const strataMemes = mysqlTable("strata_memes", {
+  id: int("id").autoincrement().primaryKey(),
+  publicUrl: mediumtext("publicUrl").notNull(),
+  mimeType: varchar("mimeType", { length: 64 }).notNull(),
+  fileName: varchar("fileName", { length: 160 }).notNull(),
+  sizeBytes: int("sizeBytes").notNull(),
+  createdAt: timestamp("createdAt").defaultNow().notNull(),
+});
+
+export type StrataMeme = typeof strataMemes.$inferSelect;

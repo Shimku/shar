@@ -1,14 +1,11 @@
 import React, { useEffect, useState } from "react";
 import { Link } from "wouter";
 import {
-  Check,
   Flag,
-  Heart,
   Info,
   Monitor,
   Shield,
   SlidersHorizontal,
-  Sparkles,
   User,
   Video,
   X,
@@ -383,6 +380,8 @@ export function CoreRevealOverlay({
   winner,
   prizeText,
   myTaps,
+  myGems = 0,
+  prizeDrawStartedAt = 0,
   deviceId,
   onChoiceSaved,
   onToast,
@@ -397,35 +396,33 @@ export function CoreRevealOverlay({
   } | null;
   prizeText: string;
   myTaps: number;
+  myGems?: number;
+  prizeDrawStartedAt?: number;
   deviceId: string;
   onChoiceSaved: (choice: "keep" | "charity" | "split") => void;
   onToast: (msg: string) => void;
 }) {
-  const [choiceBusy, setChoiceBusy] = useState(false);
+  const [spinning, setSpinning] = useState(false);
+
+  useEffect(() => {
+    if (!prizeDrawStartedAt || !winner) {
+      setSpinning(false);
+      return;
+    }
+    const elapsed = Date.now() - prizeDrawStartedAt;
+    if (elapsed < 3500) {
+      setSpinning(true);
+      const t = window.setTimeout(() => setSpinning(false), 3500 - elapsed);
+      return () => window.clearTimeout(t);
+    }
+    setSpinning(false);
+  }, [prizeDrawStartedAt, winner]);
 
   if (!showCinematic && !winner) return null;
 
-  const choosePrize = async (choice: "keep" | "charity" | "split") => {
-    setChoiceBusy(true);
-    try {
-      const res = await fetch("/api/strata/winner/choice", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ deviceId, choice }),
-      });
-      const data = await res.json();
-      if (data.ok) {
-        onChoiceSaved(choice);
-        onToast("Saved");
-      } else {
-        onToast(data.error || "Could not save");
-      }
-    } catch {
-      onToast("Offline");
-    } finally {
-      setChoiceBusy(false);
-    }
-  };
+  void deviceId;
+  void onChoiceSaved;
+  void onToast;
 
   return (
     <>
@@ -440,79 +437,33 @@ export function CoreRevealOverlay({
       )}
 
       {!showCinematic && winner && (
-        <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/75 backdrop-blur-md p-5">
-          <div className="w-full max-w-md rounded-3xl strata-glass border border-amber-400/25 p-6 text-center shadow-2xl">
-            <div className="w-12 h-12 rounded-2xl bg-amber-400/15 border border-amber-400/35 flex items-center justify-center mx-auto mb-4">
-              {winner.isMe ? (
-                <Sparkles className="w-6 h-6 text-amber-300" />
-              ) : (
-                <Heart className="w-6 h-6 text-amber-300" />
-              )}
-            </div>
-
-            {winner.isMe ? (
+        <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/75 p-5">
+          <div className="w-full max-w-md rounded-3xl strata-glass border border-white/20 p-6 text-center">
+            {spinning ? (
               <>
-                <h2 className="text-2xl font-light tracking-tight text-white">
-                  You reached the core
-                </h2>
-                {prizeText && (
-                  <p className="text-sm text-amber-200/90 mt-2">{prizeText}</p>
-                )}
-
-                {winner.claimCode && (
-                  <div className="mt-5 rounded-2xl bg-amber-400/10 border border-amber-400/30 py-4 px-5">
-                    <p className="text-[11px] uppercase tracking-widest text-amber-300/80">
-                      Claim code
-                    </p>
-                    <p className="text-3xl font-mono font-semibold tracking-[0.22em] text-amber-200 mt-1">
-                      {winner.claimCode}
-                    </p>
-                  </div>
-                )}
-
-                <div className="mt-5 grid grid-cols-3 gap-2">
-                  {(
-                    [
-                      { id: "keep", label: "Keep" },
-                      { id: "charity", label: "Donate" },
-                      { id: "split", label: "Split" },
-                    ] as const
-                  ).map((opt) => (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      disabled={choiceBusy}
-                      onClick={() => choosePrize(opt.id)}
-                      className={`min-h-[44px] px-2 rounded-xl text-xs font-medium border transition ${
-                        winner.prizeChoice === opt.id
-                          ? "bg-amber-400 text-slate-950 border-amber-300"
-                          : "bg-white/5 text-slate-200 border-white/10 hover:bg-white/10"
-                      }`}
-                    >
-                      {opt.label}
-                    </button>
-                  ))}
-                </div>
-                {winner.prizeDelivered && (
-                  <p className="mt-3 text-xs text-emerald-300 flex items-center justify-center gap-1">
-                    <Check className="w-3.5 h-3.5" />
-                    Delivered
-                  </p>
-                )}
+                <p className="text-xs uppercase tracking-widest text-slate-400">Prize draw</p>
+                <h2 className="font-doto text-3xl text-white mt-3">Drawing</h2>
+                <p className="text-sm text-slate-300 mt-2">{myGems} tickets</p>
+              </>
+            ) : winner.isMe ? (
+              <>
+                <h2 className="font-doto text-3xl text-white">You won</h2>
+                <p className="text-sm text-white mt-3">
+                  You won! Find Nikita for your prize.
+                </p>
+                {prizeText && <p className="text-xs text-slate-400 mt-2">{prizeText}</p>}
+                <p className="text-sm text-slate-300 mt-4 tabular-nums">{myGems} tickets</p>
               </>
             ) : (
               <>
-                <h2 className="text-2xl font-light tracking-tight text-white">
-                  Core broken
-                </h2>
-                <p className="text-sm text-amber-200/90 mt-2">
+                <p className="text-xs uppercase tracking-widest text-slate-400">Prize</p>
+                <h2 className="font-doto text-3xl text-white mt-2">
                   {winner.nickname || "Winner"}
+                </h2>
+                <p className="text-sm text-slate-300 mt-4 tabular-nums">{myGems} tickets</p>
+                <p className="text-xs text-slate-500 mt-1 tabular-nums">
+                  {myTaps.toLocaleString()} taps
                 </p>
-                <div className="mt-5 rounded-2xl bg-white/5 border border-white/10 py-3.5 px-5">
-                  <p className="text-xl font-light text-white tabular-nums">
-                    {myTaps.toLocaleString()} taps
-                  </p>
-                </div>
               </>
             )}
           </div>
