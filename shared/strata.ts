@@ -4,69 +4,98 @@ export interface LayerDef {
   index: number;
   key: LayerKey;
   name: string;
+  gpA: number;
+  gpB: number;
   cellCount: number;
   startIndex: number;
   radius: number;
   baseHp: number;
-  tileRadius: number;
   accentHex: string;
+  bgCenter: string;
+  bgEdge: string;
+  floorGlowHex: string;
 }
 
+/**
+ * 5 concentric seamless Goldberg polyhedron shells:
+ * GP(4,0)=162, GP(4,1)=212, GP(5,0)=252, GP(5,1)=312, GP(5,1)=312 => 1,250 tiles total.
+ * Each shell has exact (N - 12) hexagons and 12 pentagons with zero gaps.
+ */
 export const SHELL_LAYERS: readonly LayerDef[] = [
   {
     index: 0,
     key: "glass",
     name: "Glass",
-    cellCount: 150,
+    gpA: 4,
+    gpB: 0,
+    cellCount: 162,
     startIndex: 0,
     radius: 2.32,
     baseHp: 1,
-    tileRadius: 0.34,
     accentHex: "#7dd3fc",
+    bgCenter: "rgba(18, 62, 82, 0.72)",
+    bgEdge: "#060b11",
+    floorGlowHex: "#38bdf8",
   },
   {
     index: 1,
     key: "ice",
     name: "Ice",
-    cellCount: 200,
-    startIndex: 150,
-    radius: 2.0,
+    gpA: 4,
+    gpB: 1,
+    cellCount: 212,
+    startIndex: 162,
+    radius: 2.02,
     baseHp: 2,
-    tileRadius: 0.265,
     accentHex: "#dbeafe",
+    bgCenter: "rgba(38, 66, 98, 0.72)",
+    bgEdge: "#070c14",
+    floorGlowHex: "#bae6fd",
   },
   {
     index: 2,
     key: "stone",
     name: "Stone",
-    cellCount: 250,
-    startIndex: 350,
-    radius: 1.68,
+    gpA: 5,
+    gpB: 0,
+    cellCount: 252,
+    startIndex: 374,
+    radius: 1.72,
     baseHp: 3,
-    tileRadius: 0.205,
-    accentHex: "#a8a29e",
+    accentHex: "#d6b892",
+    bgCenter: "rgba(68, 56, 44, 0.74)",
+    bgEdge: "#0b0907",
+    floorGlowHex: "#d6b892",
   },
   {
     index: 3,
     key: "metal",
     name: "Metal",
-    cellCount: 300,
-    startIndex: 600,
-    radius: 1.36,
+    gpA: 5,
+    gpB: 1,
+    cellCount: 312,
+    startIndex: 626,
+    radius: 1.42,
     baseHp: 4,
-    tileRadius: 0.156,
-    accentHex: "#94a3b8",
+    accentHex: "#93c5fd",
+    bgCenter: "rgba(28, 46, 74, 0.76)",
+    bgEdge: "#060910",
+    floorGlowHex: "#60a5fa",
   },
   {
     index: 4,
     key: "crystal",
     name: "Crystal",
-    cellCount: 300,
-    startIndex: 900,
-    radius: 1.05,
+    gpA: 5,
+    gpB: 1,
+    cellCount: 312,
+    startIndex: 938,
+    radius: 1.12,
     baseHp: 5,
-    tileRadius: 0.125,
-    accentHex: "#a78bfa",
+    accentHex: "#c084fc",
+    bgCenter: "rgba(54, 24, 92, 0.76)",
+    bgEdge: "#080510",
+    floorGlowHex: "#a855f7",
   },
 ] as const;
 
@@ -74,21 +103,25 @@ export const CORE_LAYER: LayerDef = {
   index: 5,
   key: "core",
   name: "Core",
+  gpA: 0,
+  gpB: 0,
   cellCount: 1,
-  startIndex: 1200,
-  radius: 0.56,
+  startIndex: 1250,
+  radius: 0.62,
   baseHp: 60,
-  tileRadius: 0.56,
   accentHex: "#fbbf24",
+  bgCenter: "rgba(92, 62, 16, 0.78)",
+  bgEdge: "#0b0804",
+  floorGlowHex: "#fbbf24",
 };
 
 export const ALL_LAYERS: readonly LayerDef[] = [...SHELL_LAYERS, CORE_LAYER];
 
-export const TOTAL_SHELL_CELLS = 1200;
-export const CORE_CELL_INDEX = 1200;
+export const TOTAL_SHELL_CELLS = 1250;
+export const CORE_CELL_INDEX = 1250;
 
 export const BASE_TOTAL_HP =
-  SHELL_LAYERS.reduce((sum, l) => sum + l.cellCount * l.baseHp, 0) + CORE_LAYER.baseHp; // 4060
+  SHELL_LAYERS.reduce((sum, l) => sum + l.cellCount * l.baseHp, 0) + CORE_LAYER.baseHp; // 4210
 
 export const MAX_TAPS_PER_SECOND = 8;
 export const COMBO_WINDOW_MS = 1000;
@@ -101,13 +134,23 @@ export const COMBO_MILESTONES: Record<number, number> = {
   100: 100,
 };
 
-export const BRUSH_MAX_CELLS = 12;
-export const BRUSH_COOLDOWN_MS = 6000;
-export const BRUSH_MAX_PER_MINUTE = 8;
-export const GRAFFITI_PLAYER_SHARE_CAP = 0.2;
-export const STAMP_MAX_CELLS = 24;
+// Paint tank rules: 20 tiles max, refills 1 tile every 3 seconds for free, or 15 coins for full refill
+export const PAINT_TANK_MAX = 20;
+export const PAINT_TANK_REFILL_INTERVAL_MS = 3000;
+export const PAINT_REFILL_COIN_COST = 15;
+export const GRAFFITI_PLAYER_SHARE_CAP = 0.25;
+
+// Single-tile image stamp rules
+export const STAMP_COIN_COST = 20;
+export const STAMP_PRICE_PENCE = 49; // 0.49 GBP
+export const STAMP_CHARITY_PERCENT = 30;
+export const STAMP_CHARITY_PENCE = 15; // 30% of 49p -> 15p (0.15 GBP)
 export const STAMP_MAX_BYTES = 200 * 1024;
 export const STAMP_MAX_DIM = 512;
+
+// Sponsor match: every coin purchase adds 1p to the demo charity counter
+export const COIN_SPONSOR_MATCH_PENCE = 1;
+export const SPONSOR_MATCH_LABEL = "Sponsor match, demo";
 
 export const ODD_COOLDOWN_MS = 45_000;
 export const KIND_LINK_MAX_PER_HOUR = 5;
@@ -165,6 +208,37 @@ export const POWERUP_MAP: Record<PowerUpDef["id"], PowerUpDef> = {
   surge: POWERUPS[2],
 };
 
+export function computeRefilledPaintTank(
+  savedTank: number,
+  savedUpdatedAt: number,
+  now: number
+): { tank: number; updatedAt: number; nextRefillInMs: number } {
+  const clamped = Math.max(0, Math.min(PAINT_TANK_MAX, savedTank));
+  if (clamped >= PAINT_TANK_MAX) {
+    return { tank: PAINT_TANK_MAX, updatedAt: now, nextRefillInMs: 0 };
+  }
+  const baseAt = savedUpdatedAt > 0 ? savedUpdatedAt : now;
+  const elapsed = Math.max(0, now - baseAt);
+  const gained = Math.floor(elapsed / PAINT_TANK_REFILL_INTERVAL_MS);
+  if (gained <= 0) {
+    return {
+      tank: clamped,
+      updatedAt: baseAt,
+      nextRefillInMs: PAINT_TANK_REFILL_INTERVAL_MS - elapsed,
+    };
+  }
+  const nextTank = Math.min(PAINT_TANK_MAX, clamped + gained);
+  if (nextTank >= PAINT_TANK_MAX) {
+    return { tank: PAINT_TANK_MAX, updatedAt: now, nextRefillInMs: 0 };
+  }
+  const newUpdatedAt = baseAt + gained * PAINT_TANK_REFILL_INTERVAL_MS;
+  return {
+    tank: nextTank,
+    updatedAt: newUpdatedAt,
+    nextRefillInMs: Math.max(0, PAINT_TANK_REFILL_INTERVAL_MS - (now - newUpdatedAt)),
+  };
+}
+
 export function formatGbp(pence: number): string {
   return `${(pence / 100).toFixed(2)} GBP`;
 }
@@ -174,7 +248,12 @@ export function formatGbpSymbol(pence: number): string {
 }
 
 // 16 vivid, bold graffiti palette colours (index 1..16). Index 0 = clear / unpainted.
-export const GRAFFITI_PALETTE: readonly { index: number; name: string; hex: string; rgb: [number, number, number] }[] = [
+export const GRAFFITI_PALETTE: readonly {
+  index: number;
+  name: string;
+  hex: string;
+  rgb: [number, number, number];
+}[] = [
   { index: 1, name: "Coral Red", hex: "#ff4d5a", rgb: [255, 77, 90] },
   { index: 2, name: "Tangerine", hex: "#ff8c24", rgb: [255, 140, 36] },
   { index: 3, name: "Sun Gold", hex: "#ffd426", rgb: [255, 212, 38] },
@@ -192,24 +271,6 @@ export const GRAFFITI_PALETTE: readonly { index: number; name: string; hex: stri
   { index: 15, name: "Indigo Ink", hex: "#312e81", rgb: [49, 46, 129] },
   { index: 16, name: "Obsidian", hex: "#18181b", rgb: [24, 24, 27] },
 ] as const;
-
-export function quantiseRgbToPaletteIndex(r: number, g: number, b: number, a = 255): number {
-  if (a < 64) return 0;
-  let bestIdx = 1;
-  let bestDist = Infinity;
-  for (const swatch of GRAFFITI_PALETTE) {
-    const dr = r - swatch.rgb[0];
-    const dg = g - swatch.rgb[1];
-    const db = b - swatch.rgb[2];
-    // Perceptual weighting
-    const dist = dr * dr * 0.3 + dg * dg * 0.59 + db * db * 0.11;
-    if (dist < bestDist) {
-      bestDist = dist;
-      bestIdx = swatch.index;
-    }
-  }
-  return bestIdx;
-}
 
 export const KIND_PROMPTS: readonly string[] = [
   "Text your mum something kind",
@@ -233,6 +294,12 @@ export const SOUND_SLOT_KEYS: readonly string[] = [
     `${l.key}_ambient_loop`,
   ]),
   "core_reveal",
+  "layer_revealed",
+  "chisel_activate",
+  "shockwave_hit",
+  "paint_dab",
+  "stamp_placed",
+  "kind_link_opened",
   "powerup_buy",
   "surge_start",
   "ui_tick",
@@ -317,36 +384,377 @@ export interface CellCoords {
   nz: number;
 }
 
-const GOLDEN_ANGLE = Math.PI * (3 - Math.sqrt(5));
+export interface GoldbergCell extends CellCoords {
+  /** Unit-sphere polygon corner vertices ordered CCW around (nx, ny, nz) */
+  vertices: [number, number, number][];
+  /** Planar UVs in [0, 1] x [0, 1] mapped to fit the hexagon/pentagon cleanly */
+  uvs: [number, number][];
+  /** Global cell indices of edge-adjacent tiles on the same layer */
+  neighbours: number[];
+}
 
+type Vec3 = [number, number, number];
+
+function vSub(p: Vec3, q: Vec3): Vec3 {
+  return [p[0] - q[0], p[1] - q[1], p[2] - q[2]];
+}
+function vCross(p: Vec3, q: Vec3): Vec3 {
+  return [
+    p[1] * q[2] - p[2] * q[1],
+    p[2] * q[0] - p[0] * q[2],
+    p[0] * q[1] - p[1] * q[0],
+  ];
+}
+function vDot(p: Vec3, q: Vec3): number {
+  return p[0] * q[0] + p[1] * q[1] + p[2] * q[2];
+}
+function vNorm(p: Vec3): Vec3 {
+  const l = Math.hypot(p[0], p[1], p[2]) || 1;
+  return [p[0] / l, p[1] / l, p[2] / l];
+}
+
+interface RawGoldbergMesh {
+  centers: Vec3[];
+  polygons: Vec3[][];
+  localNeighbours: number[][];
+}
+
+const _rawGoldbergCache = new Map<string, RawGoldbergMesh>();
+
+/**
+ * Deterministic seamless Goldberg polyhedron GP(a, b) constructed via the
+ * exact spherical Delaunay triangulation (3D convex hull) of the Eisenstein
+ * triangular lattice mapped across the 20 faces of a regular icosahedron.
+ * Guarantees exactly 12 pentagons and (10*(a^2+ab+b^2) - 10) hexagons with zero gaps.
+ */
+function buildRawGoldberg(a: number, b: number): RawGoldbergMesh {
+  const key = `${a},${b}`;
+  const cached = _rawGoldbergCache.get(key);
+  if (cached) return cached;
+
+  const phi = (1 + Math.sqrt(5)) / 2;
+  const icoVerts: Vec3[] = (
+    [
+      [-1, phi, 0],
+      [1, phi, 0],
+      [-1, -phi, 0],
+      [1, -phi, 0],
+      [0, -1, phi],
+      [0, 1, phi],
+      [0, -1, -phi],
+      [0, 1, -phi],
+      [phi, 0, -1],
+      [phi, 0, 1],
+      [-phi, 0, -1],
+      [-phi, 0, 1],
+    ] as Vec3[]
+  ).map(vNorm);
+
+  const icoFaces: [number, number, number][] = [
+    [0, 11, 5],
+    [0, 5, 1],
+    [0, 1, 7],
+    [0, 7, 10],
+    [0, 10, 11],
+    [1, 5, 9],
+    [5, 11, 4],
+    [11, 10, 2],
+    [10, 7, 6],
+    [7, 1, 8],
+    [3, 9, 4],
+    [3, 4, 2],
+    [3, 2, 6],
+    [3, 6, 8],
+    [3, 8, 9],
+    [4, 9, 5],
+    [2, 4, 11],
+    [6, 2, 10],
+    [8, 6, 7],
+    [9, 8, 1],
+  ];
+
+  const T = a * a + a * b + b * b;
+  const localPts: [number, number, number][] = [];
+  const bound = a + b + 1;
+  for (let u = -bound; u <= bound; u++) {
+    for (let v = -bound; v <= bound; v++) {
+      const s = (u * (a + b) + v * b) / T;
+      const t = (-u * b + v * a) / T;
+      const r = 1 - s - t;
+      if (r >= -1e-9 && s >= -1e-9 && t >= -1e-9) {
+        localPts.push([Math.max(0, r), Math.max(0, s), Math.max(0, t)]);
+      }
+    }
+  }
+
+  const pts: Vec3[] = [];
+  const ptKeyMap = new Map<string, number>();
+  for (const [i0, i1, i2] of icoFaces) {
+    const A = icoVerts[i0];
+    const B = icoVerts[i1];
+    const C = icoVerts[i2];
+    for (const [r, s, t] of localPts) {
+      const p = vNorm([
+        r * A[0] + s * B[0] + t * C[0],
+        r * A[1] + s * B[1] + t * C[1],
+        r * A[2] + s * B[2] + t * C[2],
+      ]);
+      const pKey = `${Math.round(p[0] * 1e4)},${Math.round(p[1] * 1e4)},${Math.round(p[2] * 1e4)}`;
+      if (!ptKeyMap.has(pKey)) {
+        ptKeyMap.set(pKey, pts.length);
+        pts.push(p);
+      }
+    }
+  }
+
+  // Exact incremental 3D convex hull on the unit sphere (= spherical Delaunay triangulation)
+  const p0 = 0;
+  let p1 = 1;
+  let bestD = -1;
+  for (let i = 1; i < pts.length; i++) {
+    const dv = vSub(pts[i], pts[p0]);
+    const d = vDot(dv, dv);
+    if (d > bestD) {
+      bestD = d;
+      p1 = i;
+    }
+  }
+  const e01 = vSub(pts[p1], pts[p0]);
+  let p2 = 2;
+  bestD = -1;
+  for (let i = 0; i < pts.length; i++) {
+    if (i === p0 || i === p1) continue;
+    const c = vCross(e01, vSub(pts[i], pts[p0]));
+    const d = vDot(c, c);
+    if (d > bestD) {
+      bestD = d;
+      p2 = i;
+    }
+  }
+  const n012 = vCross(e01, vSub(pts[p2], pts[p0]));
+  let p3 = 3;
+  bestD = -1;
+  for (let i = 0; i < pts.length; i++) {
+    if (i === p0 || i === p1 || i === p2) continue;
+    const d = Math.abs(vDot(n012, vSub(pts[i], pts[p0])));
+    if (d > bestD) {
+      bestD = d;
+      p3 = i;
+    }
+  }
+
+  const interior: Vec3 = [
+    (pts[p0][0] + pts[p1][0] + pts[p2][0] + pts[p3][0]) * 0.25,
+    (pts[p0][1] + pts[p1][1] + pts[p2][1] + pts[p3][1]) * 0.25,
+    (pts[p0][2] + pts[p1][2] + pts[p2][2] + pts[p3][2]) * 0.25,
+  ];
+
+  interface HullTri {
+    v: [number, number, number];
+    n: Vec3;
+    d: number;
+  }
+
+  const makeTri = (i: number, j: number, k: number, checkInterior = false): HullTri => {
+    let aIdx = i;
+    let bIdx = j;
+    let cIdx = k;
+    let n = vCross(vSub(pts[bIdx], pts[aIdx]), vSub(pts[cIdx], pts[aIdx]));
+    if (checkInterior && vDot(n, vSub(pts[aIdx], interior)) < 0) {
+      const tmp = bIdx;
+      bIdx = cIdx;
+      cIdx = tmp;
+      n = [-n[0], -n[1], -n[2]];
+    }
+    n = vNorm(n);
+    return { v: [aIdx, bIdx, cIdx], n, d: vDot(n, pts[aIdx]) };
+  };
+
+  let hull: HullTri[] = [
+    makeTri(p0, p1, p2, true),
+    makeTri(p0, p1, p3, true),
+    makeTri(p0, p2, p3, true),
+    makeTri(p1, p2, p3, true),
+  ];
+
+  const used = new Set([p0, p1, p2, p3]);
+  for (let idx = 0; idx < pts.length; idx++) {
+    if (used.has(idx)) continue;
+    const p = pts[idx];
+    const visible: HullTri[] = [];
+    const kept: HullTri[] = [];
+    for (const tri of hull) {
+      if (vDot(tri.n, p) - tri.d > 1e-9) {
+        visible.push(tri);
+      } else {
+        kept.push(tri);
+      }
+    }
+    if (visible.length === 0) continue;
+
+    const horizon = new Map<string, [number, number]>();
+    for (const tri of visible) {
+      for (let e = 0; e < 3; e++) {
+        const u = tri.v[e];
+        const w = tri.v[(e + 1) % 3];
+        const revKey = `${w},${u}`;
+        if (horizon.has(revKey)) {
+          horizon.delete(revKey);
+        } else {
+          horizon.set(`${u},${w}`, [u, w]);
+        }
+      }
+    }
+    horizon.forEach(([u, w]) => {
+      kept.push(makeTri(u, w, idx, false));
+    });
+    hull = kept;
+  }
+
+  // Dual polygons: each vertex i becomes a Goldberg face whose corners are the
+  // spherical centroids of incident Delaunay triangles ordered CCW around pts[i].
+  const triCenters: Vec3[] = hull.map((tri) => {
+    const A = pts[tri.v[0]];
+    const B = pts[tri.v[1]];
+    const C = pts[tri.v[2]];
+    return vNorm([A[0] + B[0] + C[0], A[1] + B[1] + C[1], A[2] + B[2] + C[2]]);
+  });
+
+  const incidentTris: number[][] = Array.from({ length: pts.length }, () => []);
+  const neighbourSets: Set<number>[] = Array.from({ length: pts.length }, () => new Set<number>());
+
+  hull.forEach((tri, ti) => {
+    const [aIdx, bIdx, cIdx] = tri.v;
+    incidentTris[aIdx].push(ti);
+    incidentTris[bIdx].push(ti);
+    incidentTris[cIdx].push(ti);
+    neighbourSets[aIdx].add(bIdx);
+    neighbourSets[aIdx].add(cIdx);
+    neighbourSets[bIdx].add(aIdx);
+    neighbourSets[bIdx].add(cIdx);
+    neighbourSets[cIdx].add(aIdx);
+    neighbourSets[cIdx].add(bIdx);
+  });
+
+  const polygons: Vec3[][] = [];
+  for (let i = 0; i < pts.length; i++) {
+    const n = pts[i];
+    // Local orthonormal tangent basis around n
+    const ref: Vec3 = Math.abs(n[1]) > 0.9 ? [1, 0, 0] : [0, 1, 0];
+    const tU = vNorm(vCross(ref, n));
+    const tV = vCross(n, tU);
+
+    const corners = incidentTris[i].map((ti) => {
+      const c = triCenters[ti];
+      const rel = vSub(c, n);
+      const angle = Math.atan2(vDot(rel, tV), vDot(rel, tU));
+      return { c, angle };
+    });
+    corners.sort((x, y) => x.angle - y.angle);
+    polygons.push(corners.map((item) => item.c));
+  }
+
+  const result: RawGoldbergMesh = {
+    centers: pts,
+    polygons,
+    localNeighbours: neighbourSets.map((s) => Array.from(s)),
+  };
+  _rawGoldbergCache.set(key, result);
+  return result;
+}
+
+let _cachedGoldbergLayers: GoldbergCell[][] | null = null;
 let _cachedCoords: CellCoords[] | null = null;
 let _cachedNeighbours: Map<number, number[]> | null = null;
 
-export function getAllCellCoords(): CellCoords[] {
-  if (_cachedCoords) return _cachedCoords;
-  const coords: CellCoords[] = [];
+function buildAllGoldbergLayers(): GoldbergCell[][] {
+  if (_cachedGoldbergLayers) return _cachedGoldbergLayers;
+  const layers: GoldbergCell[][] = [];
+
   for (const layer of SHELL_LAYERS) {
-    const n = layer.cellCount;
-    // Slight deterministic angular offset per layer so gaps reveal inner tiles nicely
-    const thetaOffset = layer.index * 0.73;
-    for (let i = 0; i < n; i++) {
-      const y = 1 - ((i + 0.5) / n) * 2;
-      const radiusAtY = Math.sqrt(Math.max(0, 1 - y * y));
-      const theta = GOLDEN_ANGLE * i + thetaOffset;
-      const x = Math.cos(theta) * radiusAtY;
-      const z = Math.sin(theta) * radiusAtY;
-      coords.push({
+    const raw = buildRawGoldberg(layer.gpA, layer.gpB);
+    // Slight per-layer Y rotation so inner layers don't align identically with outer seams
+    const yaw = layer.index * 0.37;
+    const cosY = Math.cos(yaw);
+    const sinY = Math.sin(yaw);
+    const rot = (v: Vec3): Vec3 => [
+      v[0] * cosY + v[2] * sinY,
+      v[1],
+      -v[0] * sinY + v[2] * cosY,
+    ];
+
+    const cells: GoldbergCell[] = [];
+    for (let i = 0; i < raw.centers.length; i++) {
+      const n = rot(raw.centers[i]);
+      const verts = raw.polygons[i].map(rot);
+
+      // Compute clean planar UV coordinates in [0, 1] x [0, 1] centred on the tile
+      const ref: Vec3 = Math.abs(n[1]) > 0.9 ? [1, 0, 0] : [0, 1, 0];
+      const tU = vNorm(vCross(ref, n));
+      const tV = vCross(n, tU);
+      const projected = verts.map((v) => {
+        const d = vSub(v, n);
+        return [vDot(d, tU), vDot(d, tV)] as [number, number];
+      });
+      let maxExtent = 0.0001;
+      for (const [pu, pv] of projected) {
+        const r = Math.hypot(pu, pv);
+        if (r > maxExtent) maxExtent = r;
+      }
+      const uvs: [number, number][] = projected.map(([pu, pv]) => [
+        0.5 + pu / (maxExtent * 2.02),
+        0.5 + pv / (maxExtent * 2.02),
+      ]);
+
+      cells.push({
         index: layer.startIndex + i,
         layerIndex: layer.index,
         localIndex: i,
-        nx: x,
-        ny: y,
-        nz: z,
+        nx: n[0],
+        ny: n[1],
+        nz: n[2],
+        vertices: verts,
+        uvs,
+        neighbours: raw.localNeighbours[i].map((ni) => layer.startIndex + ni),
+      });
+    }
+    layers.push(cells);
+  }
+
+  _cachedGoldbergLayers = layers;
+  return layers;
+}
+
+export function getGoldbergLayerCells(layerIndex: number): GoldbergCell[] {
+  const all = buildAllGoldbergLayers();
+  return all[layerIndex] ?? [];
+}
+
+export function getAllCellCoords(): CellCoords[] {
+  if (_cachedCoords) return _cachedCoords;
+  const all = buildAllGoldbergLayers();
+  const flat: CellCoords[] = [];
+  for (const layerCells of all) {
+    for (const c of layerCells) {
+      flat.push({
+        index: c.index,
+        layerIndex: c.layerIndex,
+        localIndex: c.localIndex,
+        nx: c.nx,
+        ny: c.ny,
+        nz: c.nz,
       });
     }
   }
-  _cachedCoords = coords;
-  return coords;
+  _cachedCoords = flat;
+  return flat;
+}
+
+export function getGoldbergCell(cellIndex: number): GoldbergCell | null {
+  if (cellIndex < 0 || cellIndex >= TOTAL_SHELL_CELLS) return null;
+  const l = getLayerForCell(cellIndex);
+  const cells = getGoldbergLayerCells(l.index);
+  return cells[cellIndex - l.startIndex] ?? null;
 }
 
 export function getNearestCellsInLayer(cellIndex: number, count: number): number[] {
@@ -354,8 +762,7 @@ export function getNearestCellsInLayer(cellIndex: number, count: number): number
   if (!_cachedNeighbours) {
     _cachedNeighbours = new Map();
   }
-  const cacheKey = cellIndex;
-  let sorted = _cachedNeighbours.get(cacheKey);
+  let sorted = _cachedNeighbours.get(cellIndex);
   if (!sorted) {
     const all = getAllCellCoords();
     const origin = all[cellIndex];
@@ -370,60 +777,9 @@ export function getNearestCellsInLayer(cellIndex: number, count: number): number
     }
     candidates.sort((a, b) => a.distSq - b.distSq);
     sorted = candidates.slice(0, 32).map((c) => c.idx);
-    _cachedNeighbours.set(cacheKey, sorted);
+    _cachedNeighbours.set(cellIndex, sorted);
   }
   return sorted.slice(0, Math.min(count, sorted.length));
-}
-
-export function getStampPatchWithUV(
-  centerCellIndex: number,
-  maxCells = STAMP_MAX_CELLS
-): { cellIndex: number; u: number; v: number }[] {
-  const cells = getNearestCellsInLayer(centerCellIndex, maxCells);
-  if (cells.length === 0) return [];
-  const all = getAllCellCoords();
-  const c0 = all[centerCellIndex];
-
-  // Build local orthonormal tangent basis (tU, tV) around c0 normal
-  const upX = Math.abs(c0.ny) > 0.9 ? 1 : 0;
-  const upY = Math.abs(c0.ny) > 0.9 ? 0 : 1;
-  const upZ = 0;
-
-  // tU = normalize(up x n)
-  let ux = upY * c0.nz - upZ * c0.ny;
-  let uy = upZ * c0.nx - upX * c0.nz;
-  let uz = upX * c0.ny - upY * c0.nx;
-  const uLen = Math.hypot(ux, uy, uz) || 1;
-  ux /= uLen;
-  uy /= uLen;
-  uz /= uLen;
-
-  // tV = n x tU
-  const vx = c0.ny * uz - c0.nz * uy;
-  const vy = c0.nz * ux - c0.nx * uz;
-  const vz = c0.nx * uy - c0.ny * ux;
-
-  const projected = cells.map((idx) => {
-    const p = all[idx];
-    const dx = p.nx - c0.nx;
-    const dy = p.ny - c0.ny;
-    const dz = p.nz - c0.nz;
-    const pu = dx * ux + dy * uy + dz * uz;
-    const pv = dx * vx + dy * vy + dz * vz;
-    return { cellIndex: idx, pu, pv };
-  });
-
-  let maxR = 0.0001;
-  for (const item of projected) {
-    const r = Math.hypot(item.pu, item.pv);
-    if (r > maxR) maxR = r;
-  }
-
-  return projected.map((item) => ({
-    cellIndex: item.cellIndex,
-    u: 0.5 + (item.pu / (maxR * 2.15)),
-    v: 0.5 - (item.pv / (maxR * 2.15)),
-  }));
 }
 
 const ADJECTIVES = [
@@ -462,7 +818,6 @@ export function sanitiseNickname(raw: string): { ok: boolean; value: string; rea
     return { ok: false, value: cleaned, reason: "Use at least 2 characters." };
   }
 
-  // Only allow safe readable characters
   if (!/^[\p{L}\p{N} _.-]+$/u.test(cleaned)) {
     return { ok: false, value: cleaned, reason: "Use letters, numbers, spaces or hyphens only." };
   }
@@ -534,7 +889,7 @@ export function computeCurrentLayer(cellHp: Uint8Array, coreHp: number): number 
       if (cellHp[i] > 0) return layer.index;
     }
   }
-  return coreHp > 0 ? 5 : 6; // 5 = Core exposed, 6 = Core broken
+  return coreHp > 0 ? 5 : 6;
 }
 
 export function generateClaimCode(): string {

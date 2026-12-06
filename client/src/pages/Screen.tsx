@@ -22,7 +22,12 @@ import {
   createInitialCellHp,
   formatGbpSymbol,
 } from "@shared/strata";
-import { SphereCanvas, type SphereCanvasHandle } from "@/strata/SphereCanvas";
+import {
+  SphereCanvas,
+  type ActiveStampInfo,
+  type SphereCanvasHandle,
+} from "@/strata/SphereCanvas";
+import { getStoredPrefs } from "@/strata/clientApi";
 import { soundEngine } from "@/strata/soundEngine";
 
 interface ScreenEvent {
@@ -74,6 +79,7 @@ export default function Screen() {
   const sphereRef = useRef<SphereCanvasHandle | null>(null);
   const cellHpRef = useRef<Uint8Array>(createInitialCellHp([1, 2, 3, 4, 5]));
   const graffitiRef = useRef<Uint8Array>(createEmptyGraffiti());
+  const activeStampsRef = useRef<ActiveStampInfo[]>([]);
   const versionRef = useRef<number>(0);
   const roundIdRef = useRef<number>(0);
   const prevLayerRef = useRef<number>(0);
@@ -87,11 +93,20 @@ export default function Screen() {
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [showCoreCinematic, setShowCoreCinematic] = useState(false);
   const [paintCredit, setPaintCredit] = useState<string | null>(null);
+  const [liteMode, setLiteMode] = useState<boolean>(() => getStoredPrefs().liteMode);
+  const [reducedMotion] = useState<boolean>(() => {
+    const stored = getStoredPrefs().reducedMotion;
+    if (stored) return true;
+    if (typeof window !== "undefined" && window.matchMedia) {
+      return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    }
+    return false;
+  });
 
   const publicPlayUrl =
     typeof window !== "undefined" ? `${window.location.origin}/` : "/";
   const shortUrl =
-    typeof window !== "undefined" ? window.location.host : "strata";
+    typeof window !== "undefined" ? window.location.host : "shar";
 
   // Generate large crisp QR code pointing to /
   useEffect(() => {
@@ -154,6 +169,10 @@ export default function Screen() {
             }
           }
 
+          if (Array.isArray(data.activeStamps)) {
+            activeStampsRef.current = data.activeStamps as ActiveStampInfo[];
+          }
+
           if (
             roundIdRef.current === r.id &&
             prevLayerRef.current < r.currentLayer &&
@@ -162,6 +181,9 @@ export default function Screen() {
             sphereRef.current?.triggerLayerCollapse(prevLayerRef.current);
             if (soundEnabled) {
               soundEngine.playCollapse(SHELL_LAYERS[prevLayerRef.current].key);
+              window.setTimeout(() => {
+                soundEngine.playUiEvent("layer_revealed");
+              }, 260);
             }
           }
 
@@ -188,7 +210,8 @@ export default function Screen() {
             r.currentLayer,
             r.coreHp,
             r.coreMaxHp,
-            true
+            true,
+            activeStampsRef.current
           );
 
           if (r.currentLayer < SHELL_LAYERS.length) {
@@ -255,19 +278,16 @@ export default function Screen() {
   const ringOffset = ringCircumference * (1 - pct / 100);
 
   return (
-    <div
-      className="relative w-screen h-screen overflow-hidden select-none text-slate-100"
-      style={{
-        background:
-          "radial-gradient(circle at 50% 48%, rgba(30, 36, 56, 0.45) 0%, rgba(6, 7, 11, 1) 70%)",
-      }}
-    >
-      {/* Central Rotating Sphere */}
+    <div className="relative w-screen h-screen overflow-hidden select-none text-slate-100 bg-[#060910]">
+      {/* Central Slowly Rotating Sphere with Layer-Shifting Backdrop */}
       <div className="absolute inset-0">
         <SphereCanvas
           ref={sphereRef}
           interactive={false}
           screenMode={true}
+          liteMode={liteMode}
+          reducedMotion={reducedMotion}
+          onAutoLiteMode={() => setLiteMode(true)}
           surgeActive={(state?.round.surgeRemainingMs ?? 0) > 0}
           finalStretch={currentLayerIdx === 5}
         />
@@ -277,8 +297,8 @@ export default function Screen() {
       <div className="absolute top-6 inset-x-8 z-20 flex items-start justify-between gap-6">
         <div>
           <div className="flex items-center gap-3">
-            <h1 className="text-3xl font-light tracking-[0.18em] uppercase text-white">
-              Strata
+            <h1 className="text-3xl font-light tracking-[0.2em] uppercase text-white">
+              Shar
             </h1>
             {state?.screen.simOnline && (
               <span className="rounded-full bg-sky-500/20 border border-sky-300/35 px-3 py-1 text-xs font-medium text-sky-200">
@@ -286,7 +306,10 @@ export default function Screen() {
               </span>
             )}
           </div>
-          <p className="text-sm text-slate-400 mt-1">
+          <p className="text-xs text-slate-400 mt-0.5">
+            Shar means sphere in Russian.
+          </p>
+          <p className="text-sm text-slate-300 mt-1">
             Break it together. Reach the core.
           </p>
           {state?.round.prizeText && (
@@ -359,7 +382,7 @@ export default function Screen() {
           {qrDataUrl ? (
             <img
               src={qrDataUrl}
-              alt="Scan to join Strata"
+              alt="Scan to join Shar"
               className="w-52 h-52 mx-auto rounded-2xl bg-white p-2"
             />
           ) : (

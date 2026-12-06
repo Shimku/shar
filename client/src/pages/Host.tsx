@@ -7,6 +7,7 @@ import {
   Eraser,
   FastForward,
   Flag,
+  ImagePlus,
   Lock,
   Monitor,
   Music,
@@ -16,7 +17,6 @@ import {
   RotateCcw,
   Shield,
   Sliders,
-  Trash2,
   UserX,
   Users,
   X,
@@ -25,9 +25,10 @@ import {
   ALL_LAYERS,
   SHELL_LAYERS,
   computeAutoBalance,
+  formatGbp,
   formatGbpSymbol,
 } from "@shared/strata";
-import { getHostToken, hostHeaders, setHostToken } from "@/strata/clientApi";
+import { hostHeaders, setHostToken } from "@/strata/clientApi";
 
 interface HostDashboard {
   round: {
@@ -69,8 +70,12 @@ interface HostDashboard {
     id: number;
     deviceId: string;
     nickname: string;
+    centerCellIndex: number;
     layerIndex: number;
     previewDataUrl: string | null;
+    paymentMethod: "coins" | "demo_paid";
+    coinsSpent: number;
+    paidPence: number;
     cellCount: number;
     createdAt: string;
   }[];
@@ -209,7 +214,7 @@ export default function Host() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `strata-round-${dash?.round.id ?? "summary"}.csv`;
+    a.download = `shar-round-${dash?.round.id ?? "summary"}.csv`;
     a.click();
     URL.revokeObjectURL(url);
     notify("Round summary CSV downloaded.");
@@ -234,10 +239,10 @@ export default function Host() {
         >
           <div className="flex items-center gap-2.5 text-white">
             <Lock className="w-5 h-5 text-amber-300" />
-            <h1 className="text-lg font-medium">Strata Host Console</h1>
+            <h1 className="text-lg font-medium">Shar Host Console</h1>
           </div>
           <p className="text-xs text-slate-400">
-            Enter the host PIN to manage rounds, crowd simulation, graffiti, and sound slots.
+            Enter the host PIN to approve stamps and manage rounds, crowd simulation, and sound slots.
           </p>
           <input
             type="password"
@@ -257,7 +262,7 @@ export default function Host() {
           </button>
           <div className="text-center pt-1">
             <Link href="/" className="text-xs text-slate-500 hover:text-slate-300">
-              Back to game
+              Back to Shar
             </Link>
           </div>
         </form>
@@ -266,6 +271,7 @@ export default function Host() {
   }
 
   const r = dash?.round;
+  const pendingCount = dash?.pendingStamps.length ?? 0;
   const currentLayerName =
     r && r.currentLayer < ALL_LAYERS.length
       ? ALL_LAYERS[r.currentLayer].name
@@ -274,44 +280,57 @@ export default function Host() {
   return (
     <div className="min-h-screen bg-[#06070b] text-slate-100 pb-16">
       {/* Header */}
-      <header className="border-b border-white/10 bg-[#0a0c12]/90 backdrop-blur sticky top-0 z-20">
-        <div className="max-w-6xl mx-auto px-4 py-3.5 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5">
-            <Shield className="w-5 h-5 text-amber-300" />
-            <h1 className="text-base font-medium text-white">Strata Host Console</h1>
-            {r && (
-              <span className="rounded-full bg-white/10 px-2.5 py-0.5 text-xs text-slate-300">
-                Round #{r.id} · {r.status}
-              </span>
-            )}
+      <header className="border-b border-white/10 bg-[#0a0c12]/95 backdrop-blur sticky top-0 z-20">
+        <div className="max-w-6xl mx-auto px-3.5 sm:px-4 py-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <Shield className="w-5 h-5 text-amber-300 shrink-0" />
+              <h1 className="text-base font-medium text-white truncate">Shar Host</h1>
+              {r && (
+                <span className="rounded-full bg-white/10 px-2.5 py-0.5 text-[11px] text-slate-300 shrink-0">
+                  #{r.id} · {r.status}
+                </span>
+              )}
+              {pendingCount > 0 && (
+                <span className="rounded-full bg-amber-400 text-slate-950 px-2 py-0.5 text-[11px] font-semibold tabular-nums shrink-0">
+                  {pendingCount} pending
+                </span>
+              )}
+            </div>
+            <Link
+              href="/"
+              className="sm:hidden min-h-[40px] px-3 rounded-xl bg-white/10 text-xs text-slate-200 flex items-center shrink-0"
+            >
+              Play
+            </Link>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="grid grid-cols-3 sm:flex sm:flex-wrap items-center gap-2">
             <Link
               href="/host/sounds"
-              className="min-h-[44px] px-3.5 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-medium text-white flex items-center gap-1.5"
+              className="min-h-[44px] px-3 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-medium text-white flex items-center justify-center gap-1.5"
             >
-              <Music className="w-4 h-4 text-sky-300" />
-              Sound Slots
+              <Music className="w-4 h-4 text-sky-300 shrink-0" />
+              <span className="truncate">Sounds</span>
             </Link>
             <Link
               href="/screen"
-              className="min-h-[44px] px-3.5 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-medium text-white flex items-center gap-1.5"
+              className="min-h-[44px] px-3 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-medium text-white flex items-center justify-center gap-1.5"
             >
-              <Monitor className="w-4 h-4 text-amber-300" />
-              Big Screen
+              <Monitor className="w-4 h-4 text-amber-300 shrink-0" />
+              <span className="truncate">Screen</span>
             </Link>
             <button
               type="button"
               onClick={handleExportCsv}
-              className="min-h-[44px] px-3.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/30 text-xs font-medium text-emerald-200 flex items-center gap-1.5"
+              className="min-h-[44px] px-3 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/30 text-xs font-medium text-emerald-200 flex items-center justify-center gap-1.5"
             >
-              <Download className="w-4 h-4" />
-              Export round summary
+              <Download className="w-4 h-4 shrink-0" />
+              <span className="truncate">CSV</span>
             </button>
             <Link
               href="/"
-              className="min-h-[44px] px-3.5 rounded-xl bg-white/5 hover:bg-white/10 text-xs text-slate-300 flex items-center"
+              className="hidden sm:flex min-h-[44px] px-3.5 rounded-xl bg-white/5 hover:bg-white/10 text-xs text-slate-300 items-center"
             >
               Play view
             </Link>
@@ -320,59 +339,128 @@ export default function Host() {
       </header>
 
       {toast && (
-        <div className="fixed bottom-5 right-5 z-50 rounded-2xl bg-white text-slate-950 px-4 py-2.5 text-xs font-medium shadow-xl">
+        <div className="fixed bottom-5 left-4 right-4 sm:left-auto sm:right-5 z-50 rounded-2xl bg-white text-slate-950 px-4 py-3 text-xs font-medium shadow-xl text-center sm:text-left">
           {toast}
         </div>
       )}
 
-      <main className="max-w-6xl mx-auto px-4 pt-6 space-y-6">
-        {/* Top Row: Live Status + Health Panel */}
-        <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
-          <div className="rounded-2xl strata-glass p-4">
-            <p className="text-xs text-slate-400">Current layer</p>
-            <p className="text-xl font-light text-white mt-1">{currentLayerName}</p>
-            <p className="text-xs text-slate-400 mt-1 tabular-nums">
-              {r?.totalTaps.toLocaleString() ?? 0} total taps · v{r?.version ?? 0}
-            </p>
+      <main className="max-w-6xl mx-auto px-3.5 sm:px-4 pt-5 space-y-5">
+        {/* FIRST PANEL: Stamp Approval Queue (phone-first, large previews, big buttons, pending count badge) */}
+        <section className="rounded-3xl strata-glass border border-white/15 p-4 sm:p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex items-center gap-2.5">
+              <ImagePlus className="w-5 h-5 text-amber-300" />
+              <h2 className="text-base font-medium text-white">Stamp approval queue</h2>
+              <span
+                className={`rounded-full px-2.5 py-0.5 text-xs font-semibold tabular-nums ${
+                  pendingCount > 0
+                    ? "bg-amber-400 text-slate-950"
+                    : "bg-white/10 text-slate-400"
+                }`}
+              >
+                {pendingCount}
+              </span>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setConfirmAction("wipe_all")}
+              className="min-h-[44px] px-3.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-400/30 text-xs text-rose-200 flex items-center gap-1.5"
+            >
+              <Eraser className="w-4 h-4" />
+              Wipe all paint & stamps
+            </button>
           </div>
-          <div className="rounded-2xl strata-glass p-4">
-            <p className="text-xs text-slate-400 flex items-center gap-1.5">
-              <Activity className="w-3.5 h-3.5 text-emerald-300" />
-              Players seen (10s)
-            </p>
-            <p className="text-xl font-light text-white mt-1 tabular-nums">
-              {dash?.health.playersSeen10s ?? 0}
-            </p>
-            <p className="text-xs text-slate-400 mt-1 tabular-nums">
-              {dash?.health.reqPerSec ?? 0} req/s · {dash?.health.medianLatencyMs ?? 0} ms median
-            </p>
-          </div>
-          <div className="rounded-2xl strata-glass p-4">
-            <p className="text-xs text-slate-400">Given so far (demo total)</p>
-            <p className="text-xl font-semibold text-emerald-300 mt-1 tabular-nums">
-              {formatGbpSymbol(dash?.charityTotalPence ?? 0)}
-            </p>
-            <p className="text-xs text-slate-400 mt-1 truncate">
-              {r?.charityName || "A charity chosen by the crowd"}
-            </p>
-          </div>
-          <div className="rounded-2xl strata-glass p-4">
-            <p className="text-xs text-slate-400">Pending moderation</p>
-            <p className="text-xl font-light text-white mt-1 tabular-nums">
-              {(dash?.pendingStamps.length ?? 0)} stamps · {(dash?.reports.length ?? 0)} reports
-            </p>
-            <p className="text-xs text-slate-400 mt-1">
-              Graffiti wipes: {r?.graffitiWipes ?? 0}
-            </p>
-          </div>
-        </div>
+
+          {pendingCount === 0 ? (
+            <div className="rounded-2xl bg-white/[0.02] border border-white/5 py-7 px-4 text-center">
+              <p className="text-sm text-slate-400">No stamps waiting for approval.</p>
+              <p className="text-xs text-slate-500 mt-1">
+                New single-tile stamps appear here automatically every 2 seconds.
+              </p>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {dash!.pendingStamps.map((s) => (
+                <div
+                  key={s.id}
+                  className="rounded-2xl bg-white/[0.04] border border-white/12 p-4 flex flex-col gap-3.5"
+                >
+                  <div className="flex flex-col sm:flex-row items-center sm:items-start gap-4">
+                    {s.previewDataUrl ? (
+                      <div className="w-full sm:w-44 aspect-square rounded-2xl overflow-hidden bg-black border border-white/15 shrink-0 flex items-center justify-center">
+                        <img
+                          src={s.previewDataUrl}
+                          alt={`Stamp by ${s.nickname}`}
+                          className="w-full h-full object-contain"
+                        />
+                      </div>
+                    ) : (
+                      <div className="w-full sm:w-44 aspect-square rounded-2xl bg-white/5 flex items-center justify-center text-xs text-slate-500 shrink-0">
+                        No preview
+                      </div>
+                    )}
+
+                    <div className="w-full min-w-0 space-y-1.5 text-left">
+                      <p className="text-base font-medium text-white truncate">{s.nickname}</p>
+                      <p className="text-xs text-slate-300">
+                        {SHELL_LAYERS[s.layerIndex]?.name ?? "Layer"} · Tile #{s.centerCellIndex}
+                      </p>
+                      <p className="text-xs text-slate-400">
+                        {s.paymentMethod === "coins"
+                          ? `Paid ${s.coinsSpent} coins (refunded if rejected)`
+                          : `Paid ${formatGbp(s.paidPence)} demo (shows "Not approved" if rejected)`}
+                      </p>
+                      <p className="text-[11px] text-slate-500">
+                        {new Date(s.createdAt).toLocaleTimeString()}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2.5 pt-1">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        postHost(`stamps/${s.id}/review`, { approve: true }).then((d) => {
+                          if (d.ok) notify("Stamp approved and live on the sphere.");
+                        })
+                      }
+                      className="min-h-[54px] rounded-2xl bg-emerald-400 hover:bg-emerald-300 active:scale-[0.98] text-slate-950 text-sm font-semibold flex items-center justify-center gap-2 transition"
+                    >
+                      <Check className="w-5 h-5" />
+                      Approve
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        postHost(`stamps/${s.id}/review`, { approve: false }).then((d) => {
+                          if (d.ok) {
+                            notify(
+                              d.refundedCoins > 0
+                                ? `Stamp rejected. ${d.refundedCoins} coins refunded.`
+                                : "Stamp rejected."
+                            );
+                          }
+                        })
+                      }
+                      className="min-h-[54px] rounded-2xl bg-rose-500/20 hover:bg-rose-500/35 active:scale-[0.98] border border-rose-400/35 text-rose-100 text-sm font-semibold flex items-center justify-center gap-2 transition"
+                    >
+                      <X className="w-5 h-5" />
+                      Reject
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
 
         {/* Winner Card (when Core is broken) */}
         {r?.status === "completed" && (
-          <section className="rounded-3xl bg-amber-500/10 border border-amber-400/35 p-5 flex flex-wrap items-center justify-between gap-4">
+          <section className="rounded-3xl bg-amber-500/10 border border-amber-400/35 p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div>
               <p className="text-xs uppercase tracking-widest text-amber-300">Round winner</p>
-              <h2 className="text-2xl font-light text-white mt-1">
+              <h2 className="text-xl sm:text-2xl font-light text-white mt-1">
                 {r.winnerNickname || "Unknown"} · Claim code:{" "}
                 <span className="font-mono font-semibold text-amber-200">{r.claimCode}</span>
               </h2>
@@ -397,7 +485,7 @@ export default function Host() {
                   if (d.ok) notify("Marked prize delivered.");
                 })
               }
-              className="min-h-[48px] px-5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-sm font-semibold disabled:opacity-50 flex items-center gap-2"
+              className="min-h-[48px] px-5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-sm font-semibold disabled:opacity-50 flex items-center justify-center gap-2"
             >
               <Check className="w-4 h-4" />
               {r.prizeDelivered ? "Prize delivered" : "Mark prize delivered"}
@@ -405,16 +493,57 @@ export default function Host() {
           </section>
         )}
 
+        {/* Live Status + Health Panel (2x2 on phone, 4-col on desktop) */}
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+          <div className="rounded-2xl strata-glass p-3.5 sm:p-4">
+            <p className="text-xs text-slate-400">Current layer</p>
+            <p className="text-lg sm:text-xl font-light text-white mt-1">{currentLayerName}</p>
+            <p className="text-[11px] sm:text-xs text-slate-400 mt-1 tabular-nums">
+              {r?.totalTaps.toLocaleString() ?? 0} taps · v{r?.version ?? 0}
+            </p>
+          </div>
+          <div className="rounded-2xl strata-glass p-3.5 sm:p-4">
+            <p className="text-xs text-slate-400 flex items-center gap-1.5">
+              <Activity className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
+              Active (10s)
+            </p>
+            <p className="text-lg sm:text-xl font-light text-white mt-1 tabular-nums">
+              {dash?.health.playersSeen10s ?? 0}
+            </p>
+            <p className="text-[11px] sm:text-xs text-slate-400 mt-1 tabular-nums">
+              {dash?.health.reqPerSec ?? 0} req/s · {dash?.health.medianLatencyMs ?? 0} ms
+            </p>
+          </div>
+          <div className="rounded-2xl strata-glass p-3.5 sm:p-4">
+            <p className="text-xs text-slate-400">Charity (demo)</p>
+            <p className="text-lg sm:text-xl font-semibold text-emerald-300 mt-1 tabular-nums">
+              {formatGbpSymbol(dash?.charityTotalPence ?? 0)}
+            </p>
+            <p className="text-[11px] sm:text-xs text-slate-400 mt-1 truncate">
+              {r?.charityName || "A charity chosen by the crowd"}
+            </p>
+          </div>
+          <div className="rounded-2xl strata-glass p-3.5 sm:p-4">
+            <p className="text-xs text-slate-400">Moderation</p>
+            <p className="text-lg sm:text-xl font-light text-white mt-1 tabular-nums">
+              {pendingCount} stamps · {dash?.reports.length ?? 0} reports
+            </p>
+            <p className="text-[11px] sm:text-xs text-slate-400 mt-1">
+              Wipes: {r?.graffitiWipes ?? 0}
+            </p>
+          </div>
+        </div>
+
         {/* Controls Grid */}
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
           {/* Live Round Controls + New Round Auto-Balance */}
-          <section className="rounded-3xl strata-glass p-5 space-y-5">
-            <div className="flex items-center justify-between">
+          <section className="rounded-3xl strata-glass p-4 sm:p-5 space-y-5">
+            <div className="flex flex-wrap items-center justify-between gap-2.5">
               <h2 className="text-sm font-medium text-white flex items-center gap-2">
                 <Sliders className="w-4 h-4 text-amber-300" />
                 Round controls
               </h2>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 {r?.status === "active" ? (
                   <button
                     type="button"
@@ -516,7 +645,7 @@ export default function Host() {
                 </p>
               </div>
 
-              <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+              <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer py-1">
                 <input
                   type="checkbox"
                   checked={startInWaiting}
@@ -525,7 +654,7 @@ export default function Host() {
                 Start in Welcome screen (wait until you press Start round)
               </label>
 
-              <div className="flex flex-wrap gap-2 pt-1">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1">
                 <button
                   type="button"
                   onClick={() =>
@@ -537,9 +666,9 @@ export default function Host() {
                       if (d.ok) notify(`Started round #${d.roundId} (${d.balance.factor}x).`);
                     })
                   }
-                  className="flex-1 min-h-[48px] rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-semibold"
+                  className="min-h-[48px] px-3 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-semibold"
                 >
-                  New balanced round ({previewBalance.factor}x)
+                  Balanced ({previewBalance.factor}x)
                 </button>
                 <button
                   type="button"
@@ -553,14 +682,14 @@ export default function Host() {
                       if (d.ok) notify(`Started 1x demo round #${d.roundId}.`);
                     })
                   }
-                  className="min-h-[48px] px-3.5 rounded-xl bg-white/10 hover:bg-white/15 text-xs text-white"
+                  className="min-h-[48px] px-3 rounded-xl bg-white/10 hover:bg-white/15 text-xs text-white"
                 >
                   Demo 1x round
                 </button>
                 <button
                   type="button"
                   onClick={() => setConfirmAction("reset")}
-                  className="min-h-[48px] px-3.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-400/30 text-xs text-rose-200 flex items-center gap-1.5"
+                  className="min-h-[48px] px-3 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-400/30 text-xs text-rose-200 flex items-center justify-center gap-1.5"
                 >
                   <RotateCcw className="w-3.5 h-3.5" />
                   Reset sphere
@@ -570,11 +699,11 @@ export default function Host() {
           </section>
 
           {/* Simulated Crowd + Prize & Charity Copy */}
-          <section className="space-y-6">
+          <section className="space-y-5">
             {/* Simulated Crowd */}
-            <div className="rounded-3xl strata-glass p-5 space-y-4">
-              <div className="flex items-center justify-between">
-                <div>
+            <div className="rounded-3xl strata-glass p-4 sm:p-5 space-y-4">
+              <div className="flex items-center justify-between gap-3">
+                <div className="min-w-0">
                   <h2 className="text-sm font-medium text-white flex items-center gap-2">
                     <Users className="w-4 h-4 text-sky-300" />
                     Simulated crowd
@@ -595,17 +724,17 @@ export default function Host() {
                         notify(d.simEnabled ? "Simulated crowd enabled." : "Simulated crowd off.");
                     })
                   }
-                  className={`min-h-[48px] px-4 rounded-xl text-xs font-semibold transition ${
+                  className={`min-h-[48px] px-4 rounded-xl text-xs font-semibold shrink-0 transition ${
                     r?.simEnabled
                       ? "bg-sky-400 text-slate-950"
                       : "bg-white/10 text-white hover:bg-white/15"
                   }`}
                 >
-                  {r?.simEnabled ? "Crowd sim ON" : "Crowd sim OFF"}
+                  {r?.simEnabled ? "Sim ON" : "Sim OFF"}
                 </button>
               </div>
 
-              <div className="grid grid-cols-2 gap-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <label className="text-xs text-slate-300 space-y-1.5">
                   <div className="flex justify-between">
                     <span>Sim players</span>
@@ -617,9 +746,9 @@ export default function Host() {
                     max={60}
                     value={simCount}
                     onChange={(e) => setSimCount(Number(e.target.value))}
-                    onMouseUp={() =>
+                    onPointerUp={() =>
                       r?.simEnabled &&
-                      postHost("sim", {
+                      void postHost("sim", {
                         simEnabled: true,
                         simPlayerCount: simCount,
                         simTapRate: simRate,
@@ -643,9 +772,9 @@ export default function Host() {
                     step={0.5}
                     value={simRate}
                     onChange={(e) => setSimRate(Number(e.target.value))}
-                    onMouseUp={() =>
+                    onPointerUp={() =>
                       r?.simEnabled &&
-                      postHost("sim", {
+                      void postHost("sim", {
                         simEnabled: true,
                         simPlayerCount: simCount,
                         simTapRate: simRate,
@@ -658,7 +787,7 @@ export default function Host() {
             </div>
 
             {/* Prize & Charity Copy */}
-            <div className="rounded-3xl strata-glass p-5 space-y-3">
+            <div className="rounded-3xl strata-glass p-4 sm:p-5 space-y-3">
               <h2 className="text-sm font-medium text-white">Prize & charity text</h2>
               <label className="block text-xs text-slate-400 space-y-1">
                 <span>Prize text (shown as "Prize: ...")</span>
@@ -690,7 +819,7 @@ export default function Host() {
                     if (d.ok) notify("Updated prize and charity text.");
                   })
                 }
-                className="min-h-[48px] px-4 rounded-xl bg-white text-slate-950 text-xs font-semibold"
+                className="w-full sm:w-auto min-h-[48px] px-5 rounded-xl bg-white text-slate-950 text-xs font-semibold"
               >
                 Save copy
               </button>
@@ -698,157 +827,89 @@ export default function Host() {
           </section>
         </div>
 
-        {/* Graffiti Queue + Nickname Reports */}
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-          {/* Graffiti Queue */}
-          <section className="rounded-3xl strata-glass p-5 space-y-4">
-            <div className="flex items-center justify-between gap-2">
-              <h2 className="text-sm font-medium text-white">Graffiti queue & wipes</h2>
-              <button
-                type="button"
-                onClick={() => setConfirmAction("wipe_all")}
-                className="min-h-[44px] px-3.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-400/30 text-xs text-rose-200 flex items-center gap-1.5"
-              >
-                <Eraser className="w-4 h-4" />
-                Wipe all graffiti
-              </button>
+        {/* Nickname Reports */}
+        <section className="rounded-3xl strata-glass p-4 sm:p-5 space-y-4">
+          <h2 className="text-sm font-medium text-white flex items-center gap-2">
+            <Flag className="w-4 h-4 text-rose-300" />
+            Nickname reports
+            {(dash?.reports.length ?? 0) > 0 && (
+              <span className="rounded-full bg-rose-500/25 text-rose-200 px-2 py-0.5 text-xs font-semibold tabular-nums">
+                {dash!.reports.length}
+              </span>
+            )}
+          </h2>
+          {(dash?.reports.length ?? 0) === 0 ? (
+            <p className="text-xs text-slate-500 py-3 text-center">No open reports.</p>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {dash!.reports.map((rep) => (
+                <div
+                  key={rep.id}
+                  className="rounded-2xl bg-rose-500/10 border border-rose-400/20 p-3.5 space-y-2.5"
+                >
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="font-medium text-white">{rep.reportedNickname}</span>
+                    <span className="text-slate-400">
+                      {new Date(rep.createdAt).toLocaleTimeString()}
+                    </span>
+                  </div>
+                  {rep.reason && (
+                    <p className="text-xs text-slate-300">Reason: {rep.reason}</p>
+                  )}
+                  <div className="flex flex-wrap gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        postHost("moderate", {
+                          deviceId: rep.reportedDeviceId,
+                          action: "rename",
+                          reportId: rep.id,
+                        }).then((d) => {
+                          if (d.ok) notify("Player renamed to a friendly name.");
+                        })
+                      }
+                      className="min-h-[44px] px-3 rounded-xl bg-white/10 hover:bg-white/15 text-xs text-white"
+                    >
+                      Rename randomly
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        postHost("moderate", {
+                          deviceId: rep.reportedDeviceId,
+                          action: "remove",
+                          reportId: rep.id,
+                        }).then((d) => {
+                          if (d.ok) notify("Player removed and graffiti wiped.");
+                        })
+                      }
+                      className="min-h-[44px] px-3 rounded-xl bg-rose-500 hover:bg-rose-400 text-xs font-medium text-white flex items-center gap-1"
+                    >
+                      <UserX className="w-3.5 h-3.5" />
+                      Remove & wipe
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        postHost("moderate", {
+                          deviceId: rep.reportedDeviceId,
+                          action: "dismiss",
+                          reportId: rep.id,
+                        })
+                      }
+                      className="min-h-[44px] px-3 rounded-xl bg-white/5 text-xs text-slate-300"
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                </div>
+              ))}
             </div>
+          )}
+        </section>
 
-            {(dash?.pendingStamps.length ?? 0) === 0 ? (
-              <p className="text-xs text-slate-500 py-4 text-center">
-                No image stamps waiting for approval.
-              </p>
-            ) : (
-              <div className="space-y-3">
-                {dash!.pendingStamps.map((s) => (
-                  <div
-                    key={s.id}
-                    className="rounded-2xl bg-white/[0.04] border border-white/10 p-3 flex items-center justify-between gap-3"
-                  >
-                    <div className="flex items-center gap-3 min-w-0">
-                      {s.previewDataUrl && (
-                        <img
-                          src={s.previewDataUrl}
-                          alt={`Stamp by ${s.nickname}`}
-                          className="w-16 h-16 rounded-xl object-cover border border-white/15 shrink-0 bg-black"
-                        />
-                      )}
-                      <div className="min-w-0">
-                        <p className="text-sm font-medium text-white truncate">{s.nickname}</p>
-                        <p className="text-xs text-slate-400">
-                          {SHELL_LAYERS[s.layerIndex]?.name ?? "Layer"} · {s.cellCount} tiles
-                        </p>
-                      </div>
-                    </div>
-                    <div className="flex items-center gap-2 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          postHost(`stamps/${s.id}/review`, { approve: true }).then((d) => {
-                            if (d.ok) notify("Stamp approved and applied to sphere.");
-                          })
-                        }
-                        className="min-h-[44px] px-3.5 rounded-xl bg-emerald-400 hover:bg-emerald-300 text-slate-950 text-xs font-semibold"
-                      >
-                        Approve
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          postHost(`stamps/${s.id}/review`, { approve: false }).then((d) => {
-                            if (d.ok) notify("Stamp rejected and deleted.");
-                          })
-                        }
-                        className="min-h-[44px] px-3.5 rounded-xl bg-white/10 hover:bg-rose-500/30 text-xs text-white"
-                      >
-                        Reject
-                      </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </section>
-
-          {/* Nickname Reports */}
-          <section className="rounded-3xl strata-glass p-5 space-y-4">
-            <h2 className="text-sm font-medium text-white flex items-center gap-2">
-              <Flag className="w-4 h-4 text-rose-300" />
-              Nickname reports
-            </h2>
-            {(dash?.reports.length ?? 0) === 0 ? (
-              <p className="text-xs text-slate-500 py-4 text-center">No open reports.</p>
-            ) : (
-              <div className="space-y-2.5">
-                {dash!.reports.map((rep) => (
-                  <div
-                    key={rep.id}
-                    className="rounded-2xl bg-rose-500/10 border border-rose-400/20 p-3 space-y-2"
-                  >
-                    <div className="flex items-center justify-between gap-2 text-xs">
-                      <span className="font-medium text-white">{rep.reportedNickname}</span>
-                      <span className="text-slate-400">
-                        {new Date(rep.createdAt).toLocaleTimeString()}
-                      </span>
-                    </div>
-                    {rep.reason && (
-                      <p className="text-xs text-slate-300">Reason: {rep.reason}</p>
-                    )}
-                    <div className="flex flex-wrap gap-2 pt-1">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          postHost("moderate", {
-                            deviceId: rep.reportedDeviceId,
-                            action: "rename",
-                            reportId: rep.id,
-                          }).then((d) => {
-                            if (d.ok) notify("Player renamed to a friendly name.");
-                          })
-                        }
-                        className="min-h-[40px] px-3 rounded-lg bg-white/10 hover:bg-white/15 text-xs text-white"
-                      >
-                        Rename randomly
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          postHost("moderate", {
-                            deviceId: rep.reportedDeviceId,
-                            action: "remove",
-                            reportId: rep.id,
-                          }).then((d) => {
-                            if (d.ok) notify("Player removed and graffiti wiped.");
-                          })
-                        }
-                        className="min-h-[40px] px-3 rounded-lg bg-rose-500 hover:bg-rose-400 text-xs font-medium text-white flex items-center gap-1"
-                      >
-                        <UserX className="w-3.5 h-3.5" />
-                        Remove & wipe graffiti
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          postHost("moderate", {
-                            deviceId: rep.reportedDeviceId,
-                            action: "dismiss",
-                            reportId: rep.id,
-                          })
-                        }
-                        className="min-h-[40px] px-3 rounded-lg bg-white/5 text-xs text-slate-300"
-                      >
-                        Dismiss
-                      </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </section>
-        </div>
-
-        {/* Players List (with Sim labels & Wipe player graffiti) */}
-        <section className="rounded-3xl strata-glass p-5">
+        {/* Players List (phone-friendly cards + desktop rows) */}
+        <section className="rounded-3xl strata-glass p-4 sm:p-5">
           <div className="flex items-center justify-between mb-3">
             <h2 className="text-sm font-medium text-white">Players in current round</h2>
             <button
@@ -860,21 +921,23 @@ export default function Host() {
               Refresh
             </button>
           </div>
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead className="text-slate-400 border-b border-white/10">
-                <tr>
-                  <th className="py-2 pr-3">Player</th>
-                  <th className="py-2 pr-3">Taps</th>
-                  <th className="py-2 pr-3">Coins</th>
-                  <th className="py-2 text-right">Actions</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-white/5">
-                {(dash?.players || []).map((p) => (
-                  <tr key={p.deviceId} className={p.isRemoved ? "opacity-45" : ""}>
-                    <td className="py-2.5 pr-3 font-medium text-slate-100">
-                      {p.nickname}
+
+          <div className="space-y-2">
+            {(dash?.players || []).length === 0 ? (
+              <p className="text-xs text-slate-500 py-4 text-center">No players yet.</p>
+            ) : (
+              dash!.players.map((p) => (
+                <div
+                  key={p.deviceId}
+                  className={`rounded-2xl bg-white/[0.03] border border-white/5 px-3.5 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 ${
+                    p.isRemoved ? "opacity-45" : ""
+                  }`}
+                >
+                  <div className="flex items-center justify-between sm:justify-start gap-3 min-w-0">
+                    <div className="min-w-0">
+                      <span className="text-sm font-medium text-slate-100 truncate inline-block max-w-[180px] align-bottom">
+                        {p.nickname}
+                      </span>
                       {p.isSim && (
                         <span className="ml-2 rounded bg-sky-500/20 text-sky-200 px-1.5 py-0.5 text-[10px]">
                           Sim
@@ -885,58 +948,61 @@ export default function Host() {
                           Removed
                         </span>
                       )}
-                    </td>
-                    <td className="py-2.5 pr-3 tabular-nums text-slate-300">{p.taps}</td>
-                    <td className="py-2.5 pr-3 tabular-nums text-amber-300">{p.coins}</td>
-                    <td className="py-2.5 text-right space-x-1.5 whitespace-nowrap">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          postHost("graffiti/wipe", { deviceId: p.deviceId }).then((d) => {
-                            if (d.ok) notify(`Wiped ${d.wipedCells} painted tiles.`);
-                          })
-                        }
-                        className="min-h-[36px] px-2.5 rounded-lg bg-white/5 hover:bg-white/10 text-slate-300"
-                      >
-                        Wipe graffiti
-                      </button>
-                      {!p.isSim && !p.isRemoved && (
-                        <>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              postHost("moderate", {
-                                deviceId: p.deviceId,
-                                action: "rename",
-                              }).then((d) => {
-                                if (d.ok) notify("Player renamed.");
-                              })
-                            }
-                            className="min-h-[36px] px-2.5 rounded-lg bg-white/5 hover:bg-white/10 text-slate-300"
-                          >
-                            Rename
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              postHost("moderate", {
-                                deviceId: p.deviceId,
-                                action: "remove",
-                              }).then((d) => {
-                                if (d.ok) notify("Player removed.");
-                              })
-                            }
-                            className="min-h-[36px] px-2.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-rose-200"
-                          >
-                            Remove
-                          </button>
-                        </>
-                      )}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+                    </div>
+                    <div className="flex items-center gap-3 text-xs tabular-nums shrink-0">
+                      <span className="text-slate-300">{p.taps} taps</span>
+                      <span className="text-amber-300">{p.coins} coins</span>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        postHost("graffiti/wipe", { deviceId: p.deviceId }).then((d) => {
+                          if (d.ok) notify(`Wiped ${d.wipedCells} painted tiles.`);
+                        })
+                      }
+                      className="min-h-[40px] px-3 rounded-xl bg-white/5 hover:bg-white/10 text-xs text-slate-300"
+                    >
+                      Wipe paint
+                    </button>
+                    {!p.isSim && !p.isRemoved && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            postHost("moderate", {
+                              deviceId: p.deviceId,
+                              action: "rename",
+                            }).then((d) => {
+                              if (d.ok) notify("Player renamed.");
+                            })
+                          }
+                          className="min-h-[40px] px-3 rounded-xl bg-white/5 hover:bg-white/10 text-xs text-slate-300"
+                        >
+                          Rename
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            postHost("moderate", {
+                              deviceId: p.deviceId,
+                              action: "remove",
+                            }).then((d) => {
+                              if (d.ok) notify("Player removed.");
+                            })
+                          }
+                          className="min-h-[40px] px-3 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 text-xs text-rose-200"
+                        >
+                          Remove
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </div>
+              ))
+            )}
           </div>
         </section>
       </main>
@@ -946,7 +1012,7 @@ export default function Host() {
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
           <div className="w-full max-w-sm rounded-3xl strata-glass border border-white/15 p-5 space-y-4">
             <h3 className="text-base font-medium text-white">
-              {confirmAction === "reset" ? "Reset the sphere?" : "Wipe all graffiti?"}
+              {confirmAction === "reset" ? "Reset the sphere?" : "Wipe all paint and stamps?"}
             </h3>
             <p className="text-xs text-slate-400">
               {confirmAction === "reset"

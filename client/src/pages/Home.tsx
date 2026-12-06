@@ -1,6 +1,34 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "wouter";
 import {
+  CHISEL_DAMAGE,
+  COIN_SPONSOR_MATCH_PENCE,
+  COMBO_MILESTONES,
+  COMBO_WINDOW_MS,
+  CORE_CELL_INDEX,
+  CORE_LAYER,
+  MAX_TAPS_PER_SECOND,
+  PAINT_TANK_MAX,
+  PAINT_TANK_REFILL_INTERVAL_MS,
+  SHELL_LAYERS,
+  SHOCKWAVE_RING_COUNT,
+  SPONSOR_MATCH_LABEL,
+  STAMP_CHARITY_PENCE,
+  STAMP_CHARITY_PERCENT,
+  STAMP_COIN_COST,
+  STAMP_PRICE_PENCE,
+  TOTAL_SHELL_CELLS,
+  base64ToUint8,
+  computeCurrentLayer,
+  countRemainingInLayer,
+  createEmptyGraffiti,
+  createInitialCellHp,
+  formatGbp,
+  getLayerForCell,
+  getNearestCellsInLayer,
+  type LayerKey,
+} from "@shared/strata";
+import {
   Coins,
   Flame,
   Hammer,
@@ -16,26 +44,8 @@ import {
   Zap,
 } from "lucide-react";
 import {
-  BRUSH_COOLDOWN_MS,
-  BRUSH_MAX_CELLS,
-  COMBO_MILESTONES,
-  COMBO_WINDOW_MS,
-  CORE_CELL_INDEX,
-  CORE_LAYER,
-  MAX_TAPS_PER_SECOND,
-  SHELL_LAYERS,
-  TOTAL_SHELL_CELLS,
-  base64ToUint8,
-  computeCurrentLayer,
-  countRemainingInLayer,
-  createEmptyGraffiti,
-  createInitialCellHp,
-  getLayerForCell,
-  getNearestCellsInLayer,
-  type LayerKey,
-} from "@shared/strata";
-import {
   SphereCanvas,
+  type ActiveStampInfo,
   type SphereCanvasHandle,
 } from "@/strata/SphereCanvas";
 import { soundEngine } from "@/strata/soundEngine";
@@ -59,11 +69,7 @@ import {
   type StrataPrefs,
 } from "@/strata/clientApi";
 import { WorkshopSheet } from "@/strata/WorkshopSheet";
-import {
-  GraffitiDrawer,
-  quantiseStampOnCell,
-  type PreparedStamp,
-} from "@/strata/GraffitiDrawer";
+import { GraffitiDrawer, type PreparedStamp } from "@/strata/GraffitiDrawer";
 import {
   CoreRevealOverlay,
   ProfileModal,
@@ -92,6 +98,10 @@ interface RoundMeta {
   } | null;
 }
 
+const HEX_CLIP_STYLE: React.CSSProperties = {
+  clipPath: "polygon(50% 2%, 95% 26%, 95% 74%, 50% 98%, 5% 74%, 5% 26%)",
+};
+
 export default function Home() {
   const deviceId = useMemo(() => getOrCreateDeviceId(), []);
   const sphereRef = useRef<SphereCanvasHandle | null>(null);
@@ -99,6 +109,7 @@ export default function Home() {
   // Authoritative + optimistic typed arrays
   const cellHpRef = useRef<Uint8Array>(createInitialCellHp([1, 2, 3, 4, 5]));
   const graffitiRef = useRef<Uint8Array>(createEmptyGraffiti());
+  const activeStampsRef = useRef<ActiveStampInfo[]>([]);
   const practiceHpRef = useRef<Uint8Array>(createInitialCellHp([1, 2, 3, 4, 5]));
   const practiceGraffitiRef = useRef<Uint8Array>(createEmptyGraffiti());
   const practiceCoreHpRef = useRef<number>(60);
@@ -133,13 +144,25 @@ export default function Home() {
   const [oddCooldownMs, setOddCooldownMs] = useState(0);
   const [pendingStampStatus, setPendingStampStatus] = useState<"none" | "pending">("none");
 
+  // Paint tank state (20 tiles max, +1 every 3s for free)
+  const [paintTank, setPaintTank] = useState(PAINT_TANK_MAX);
+  const paintTankRef = useRef(PAINT_TANK_MAX);
+  const [paintNextRefillInMs, setPaintNextRefillInMs] = useState(0);
+  const paintNextRefillAtRef = useRef<number>(0);
+  const [refillBusy, setRefillBusy] = useState(false);
+  const lastEmptyToastAtRef = useRef<number>(0);
+  const recentLocalCellsRef = useRef<Map<number, number>>(new Map());
+
   // UI modes & sheets
   const [mode, setMode] = useState<"play" | "paint">("play");
   const [paintTool, setPaintTool] = useState<"brush" | "stamp">("brush");
   const [selectedColor, setSelectedColor] = useState(1);
   const [preparedStamp, setPreparedStamp] = useState<PreparedStamp | null>(null);
-  const [brushCooldownSec, setBrushCooldownSec] = useState(0);
-  const [workshopOpen, setWorkshopOpen] = useState(false);
+  const [stampTargetCell, setStampTargetCell] = useState<number | null>(null);
+  const [stampCheckoutMode, setStampCheckoutMode] = useState<"choose" | "demo_confirm">("choose");
+  const [stampBusy, setStampBusy] = useState(false);
+
+  const [toolsOpen, setToolsOpen] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [showOnboarding, setShowOnboarding] = useState(() => !hasSeenOnboarding());
@@ -184,14 +207,36 @@ export default function Home() {
     soundEngine.setAmbientLayer(key);
   }, [round.currentLayer, prefs.soundEnabled]);
 
-  // Brush cooldown countdown
+  // Smooth local paint tank refill tick (+1 tile every 3s when below 20)
   useEffect(() => {
-    if (brushCooldownSec <= 0) return;
-    const t = window.setInterval(() => {
-      setBrushCooldownSec((s) => Math.max(0, s - 1));
-    }, 1000);
-    return () => window.clearInterval(t);
-  }, [brushCooldownSec > 0]);
+    const id = window.setInterval(() => {
+      if (paintTankRef.current >= PAINT_TANK_MAX) {
+        if (paintNextRefillInMs !== 0) setPaintNextRefillInMs(0);
+        return;
+      }
+      const now = Date.now();
+      if (paintNextRefillAtRef.current <= 0) {
+        paintNextRefillAtRef.current = now + PAINT_TANK_REFILL_INTERVAL_MS;
+      }
+      if (now >= paintNextRefillAtRef.current) {
+        const gained =
+          1 + Math.floor((now - paintNextRefillAtRef.current) / PAINT_TANK_REFILL_INTERVAL_MS);
+        const nextVal = Math.min(PAINT_TANK_MAX, paintTankRef.current + gained);
+        paintTankRef.current = nextVal;
+        setPaintTank(nextVal);
+        if (nextVal >= PAINT_TANK_MAX) {
+          paintNextRefillAtRef.current = 0;
+          setPaintNextRefillInMs(0);
+        } else {
+          paintNextRefillAtRef.current += gained * PAINT_TANK_REFILL_INTERVAL_MS;
+          setPaintNextRefillInMs(Math.max(0, paintNextRefillAtRef.current - now));
+        }
+      } else {
+        setPaintNextRefillInMs(Math.max(0, paintNextRefillAtRef.current - now));
+      }
+    }, 250);
+    return () => window.clearInterval(id);
+  }, [paintNextRefillInMs]);
 
   // Local tap & paint batching buffers
   const stagedTapsRef = useRef<QueuedTap[]>([]);
@@ -201,7 +246,6 @@ export default function Home() {
   const localRateTimesRef = useRef<number[]>([]);
   const localLastTapAtRef = useRef<number>(0);
   const localComboRef = useRef<number>(0);
-  const lastBrushLocalAtRef = useRef<number>(0);
   const prevLayerRef = useRef<number>(0);
 
   const updatePrefs = useCallback((patch: Partial<StrataPrefs>) => {
@@ -246,6 +290,10 @@ export default function Home() {
         }
       }
 
+      if (Array.isArray(data.activeStamps)) {
+        activeStampsRef.current = data.activeStamps as ActiveStampInfo[];
+      }
+
       // Detect layer collapse from server
       if (
         prevLayerRef.current < srvRound.currentLayer &&
@@ -255,6 +303,9 @@ export default function Home() {
         const brokenIdx = prevLayerRef.current;
         sphereRef.current?.triggerLayerCollapse(brokenIdx);
         soundEngine.playCollapse(SHELL_LAYERS[brokenIdx].key);
+        window.setTimeout(() => {
+          soundEngine.playUiEvent("layer_revealed");
+        }, 260);
         triggerHaptic([30, 40, 60], prefs.hapticsEnabled);
       }
       prevLayerRef.current = srvRound.currentLayer;
@@ -280,6 +331,15 @@ export default function Home() {
 
       // Re-sync 3D sphere (unless currently playing offline practice)
       if (!offlinePractice) {
+        const nowTs = Date.now();
+        const ignoreLocalSet = new Set<number>();
+        recentLocalCellsRef.current.forEach((ts, idx) => {
+          if (nowTs - ts <= 3000) {
+            ignoreLocalSet.add(idx);
+          } else {
+            recentLocalCellsRef.current.delete(idx);
+          }
+        });
         sphereRef.current?.syncState(
           cellHpRef.current,
           graffitiRef.current,
@@ -287,7 +347,9 @@ export default function Home() {
           srvRound.currentLayer,
           srvRound.coreHp,
           srvRound.coreMaxHp,
-          !fromBatch
+          true,
+          activeStampsRef.current,
+          ignoreLocalSet
         );
         refreshLayerRemaining(cellHpRef.current, srvRound.currentLayer, srvRound.coreHp);
       }
@@ -295,21 +357,33 @@ export default function Home() {
       if (data.player) {
         setNickname(data.player.nickname);
         setStoredNickname(data.player.nickname);
-        // Only overwrite local counters when no un-flushed local batches are pending
-        if (
+        const noPendingBatches =
           stagedTapsRef.current.length === 0 &&
-          pendingBatchesRef.current.length === 0
-        ) {
+          stagedPaintsRef.current.length === 0 &&
+          pendingBatchesRef.current.length === 0;
+
+        if (noPendingBatches) {
           setMyTaps(data.player.taps);
           setCoins(data.player.coins);
           setCombo(data.player.combo);
           localComboRef.current = data.player.combo;
+          setChiselCharges(data.player.chiselCharges ?? 0);
+          setShockwaveCharges(data.player.shockwaveCharges ?? 0);
+          if (typeof data.player.paintTank === "number") {
+            paintTankRef.current = data.player.paintTank;
+            setPaintTank(data.player.paintTank);
+            const nextMs = Number(data.player.paintNextRefillInMs ?? 0);
+            paintNextRefillAtRef.current =
+              data.player.paintTank < PAINT_TANK_MAX && nextMs > 0
+                ? Date.now() + nextMs
+                : 0;
+            setPaintNextRefillInMs(nextMs);
+          }
         } else {
           setCoins((c) => Math.max(c, data.player.coins));
           setMyTaps((t) => Math.max(t, data.player.taps));
         }
-        setChiselCharges(data.player.chiselCharges ?? 0);
-        setShockwaveCharges(data.player.shockwaveCharges ?? 0);
+
         if (typeof data.player.oddCooldownRemainingMs === "number") {
           setOddCooldownMs(data.player.oddCooldownRemainingMs);
         }
@@ -337,7 +411,7 @@ export default function Home() {
         batchId: makeBatchId(),
         roundId: roundRef.current.id || undefined,
         taps: stagedTapsRef.current.splice(0, 24),
-        paintStrokes: stagedPaintsRef.current.splice(0, 4),
+        paintStrokes: stagedPaintsRef.current.splice(0, 24),
       };
       pendingBatchesRef.current.push(nextBatch);
       savePendingBatches(pendingBatchesRef.current);
@@ -435,7 +509,6 @@ export default function Home() {
           pushToast("Back on the shared sphere.");
         }
         applyServerState(data, false);
-        // Flush any queued offline batches right away
         if (pendingBatchesRef.current.length > 0) {
           void flushQueue();
         }
@@ -446,7 +519,6 @@ export default function Home() {
         setReconnecting(true);
         if (now - offlineSinceRef.current >= 10_000 && !offlinePractice) {
           setOfflinePractice(true);
-          // Seed offline practice sphere from current snapshot
           practiceHpRef.current = new Uint8Array(cellHpRef.current);
           practiceGraffitiRef.current = new Uint8Array(graffitiRef.current);
           practiceCoreHpRef.current = Math.max(10, roundRef.current.coreHp || 60);
@@ -479,7 +551,298 @@ export default function Home() {
     return () => window.clearInterval(t);
   }, []);
 
-  // Main tap / paint handler on the 3D sphere
+  // Single-tile tap or continuous drag paint handler (never breaks tiles)
+  const handleCellPaint = useCallback(
+    (cellIndex: number) => {
+      soundEngine.unlock();
+      if (showOnboarding) {
+        setShowOnboarding(false);
+        markOnboardingSeen();
+      }
+      const curRound = roundRef.current;
+      if (offlinePractice) {
+        pushToast("Reconnect to paint the shared sphere.");
+        return;
+      }
+      if (curRound.status !== "active") {
+        pushToast(
+          curRound.status === "waiting"
+            ? "Waiting for the host to start the round."
+            : curRound.status === "paused"
+            ? "The host paused the round."
+            : "This round is complete."
+        );
+        return;
+      }
+      if (curRound.currentLayer >= SHELL_LAYERS.length || cellIndex >= TOTAL_SHELL_CELLS) {
+        pushToast("You cannot paint the Core.");
+        return;
+      }
+      if (cellHpRef.current[cellIndex] <= 0) return;
+      if (graffitiRef.current[cellIndex] === selectedColor) return;
+
+      if (selectedColor > 0) {
+        if (paintTankRef.current <= 0) {
+          const now = Date.now();
+          if (now - lastEmptyToastAtRef.current > 1800) {
+            lastEmptyToastAtRef.current = now;
+            pushToast("Paint tank empty. Wait 3s or refill for 15 coins.");
+          }
+          return;
+        }
+        const wasFull = paintTankRef.current >= PAINT_TANK_MAX;
+        paintTankRef.current = Math.max(0, paintTankRef.current - 1);
+        setPaintTank(paintTankRef.current);
+        if (wasFull) {
+          paintNextRefillAtRef.current = Date.now() + PAINT_TANK_REFILL_INTERVAL_MS;
+          setPaintNextRefillInMs(PAINT_TANK_REFILL_INTERVAL_MS);
+        }
+      }
+
+      // Optimistic single-tile paint (never touches cellHpRef)
+      graffitiRef.current[cellIndex] = selectedColor;
+      sphereRef.current?.syncState(
+        cellHpRef.current,
+        graffitiRef.current,
+        curRound.layerMaxHp,
+        curRound.currentLayer,
+        curRound.coreHp,
+        curRound.coreMaxHp,
+        false,
+        activeStampsRef.current
+      );
+      soundEngine.playUiEvent("paint_dab");
+      triggerHaptic(6, prefs.hapticsEnabled);
+
+      stagedPaintsRef.current.push({
+        cellIndex,
+        paletteIndex: selectedColor,
+      });
+    },
+    [offlinePractice, prefs.hapticsEnabled, pushToast, selectedColor, showOnboarding]
+  );
+
+  // Refill paint tank for 15 coins (+1p Sponsor match, demo)
+  const handleRefillPaint = useCallback(async () => {
+    soundEngine.unlock();
+    setRefillBusy(true);
+    try {
+      const res = await fetch("/api/strata/paint/refill", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ deviceId }),
+      });
+      const data = await res.json();
+      if (!data.ok) {
+        pushToast(data.error || "Could not refill paint tank.");
+        return;
+      }
+      soundEngine.playUiEvent("powerup_buy");
+      setCoins(data.coins);
+      paintTankRef.current = data.paintTank;
+      setPaintTank(data.paintTank);
+      paintNextRefillAtRef.current = 0;
+      setPaintNextRefillInMs(0);
+      if (typeof data.charityTotalPence === "number") {
+        setCharityTotalPence(data.charityTotalPence);
+      }
+      pushToast(`Paint refilled! +1p added (${SPONSOR_MATCH_LABEL}).`);
+    } catch {
+      pushToast("Connection needed to refill paint.");
+    } finally {
+      setRefillBusy(false);
+    }
+  }, [deviceId, pushToast]);
+
+  // Submit single-tile image stamp (20 coins or 0.49 GBP demo)
+  const submitSingleTileStamp = useCallback(
+    async (method: "coins" | "demo_paid") => {
+      if (stampTargetCell === null || !preparedStamp) return;
+      soundEngine.unlock();
+      setStampBusy(true);
+      try {
+        const res = await fetch("/api/strata/stamp", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            deviceId,
+            centerCellIndex: stampTargetCell,
+            previewDataUrl: preparedStamp.previewDataUrl,
+            method,
+          }),
+        });
+        const data = await res.json();
+        if (!data.ok) {
+          pushToast(data.error || "Could not place stamp.");
+          return;
+        }
+        soundEngine.playUiEvent("stamp_placed");
+        setPendingStampStatus("pending");
+        setPreparedStamp(null);
+        setStampTargetCell(null);
+        setStampCheckoutMode("choose");
+        if (typeof data.coins === "number") setCoins(data.coins);
+        if (typeof data.charityTotalPence === "number") {
+          setCharityTotalPence(data.charityTotalPence);
+        }
+        pushToast(
+          method === "coins"
+            ? `Stamp sent to host. +1p added (${SPONSOR_MATCH_LABEL}).`
+            : "Stamp sent to host for approval."
+        );
+      } catch {
+        pushToast("Connection needed to place stamp.");
+      } finally {
+        setStampBusy(false);
+      }
+    },
+    [deviceId, preparedStamp, pushToast, stampTargetCell]
+  );
+
+  // Shared helper to execute a tap or quick-fire power-up on a specific cell
+  const executeCellHit = useCallback(
+    (cellIndex: number, powerup: "none" | "chisel" | "shockwave") => {
+      const curRound = roundRef.current;
+      const now = Date.now();
+
+      // Client-side 8 taps/sec rate guard (drop extras silently)
+      localRateTimesRef.current = localRateTimesRef.current.filter((t) => now - t < 1000);
+      if (localRateTimesRef.current.length >= MAX_TAPS_PER_SECOND) return;
+      localRateTimesRef.current.push(now);
+
+      // Optimistic combo + tap + coin update
+      if (now - localLastTapAtRef.current <= COMBO_WINDOW_MS) {
+        localComboRef.current += 1;
+      } else {
+        localComboRef.current = 1;
+      }
+      localLastTapAtRef.current = now;
+      setCombo(localComboRef.current);
+      setMyTaps((t) => {
+        const next = t + 1;
+        if (next % 5 === 0) setCoins((c) => c + 1);
+        return next;
+      });
+      const milestone = COMBO_MILESTONES[localComboRef.current];
+      if (milestone) {
+        setCoins((c) => c + milestone);
+        pushToast(`x${localComboRef.current}! +${milestone} coins`);
+      }
+
+      const surgeMult = curRound.surgeRemainingMs > 0 ? 2 : 1;
+      const useChisel = powerup === "chisel";
+      const useShockwave = powerup === "shockwave";
+
+      if (useChisel) {
+        setChiselCharges((c) => Math.max(0, c - 1));
+        soundEngine.playUiEvent("chisel_activate");
+      } else if (useShockwave) {
+        setShockwaveCharges((c) => Math.max(0, c - 1));
+        soundEngine.playUiEvent("shockwave_hit");
+      }
+
+      if (cellIndex === CORE_CELL_INDEX && curRound.currentLayer === 5) {
+        const baseDmg = useShockwave ? 6 : useChisel ? CHISEL_DAMAGE : 1;
+        const dmg = baseDmg * surgeMult;
+        const nextCoreHp = Math.max(0, curRound.coreHp - dmg);
+        setRound((r) => ({ ...r, coreHp: nextCoreHp }));
+        sphereRef.current?.triggerTapImpact(CORE_CELL_INDEX, 5);
+        if (!useChisel && !useShockwave) soundEngine.playTap("core");
+        triggerHaptic(useShockwave ? [18, 25, 22] : 14, prefs.hapticsEnabled);
+      } else if (cellIndex < TOTAL_SHELL_CELLS && cellHpRef.current[cellIndex] > 0) {
+        const lDef = getLayerForCell(cellIndex);
+        let targetCells = [cellIndex];
+        let baseDmg = 1;
+        if (useShockwave) {
+          targetCells = getNearestCellsInLayer(cellIndex, SHOCKWAVE_RING_COUNT + 1).filter(
+            (c) => cellHpRef.current[c] > 0
+          );
+          baseDmg = 2;
+          sphereRef.current?.triggerShockwave(cellIndex);
+        } else if (useChisel) {
+          baseDmg = CHISEL_DAMAGE;
+        }
+
+        const dmg = baseDmg * surgeMult;
+        let anyBroke = false;
+        for (const cIdx of targetCells) {
+          recentLocalCellsRef.current.set(cIdx, now);
+          const nextHp = Math.max(0, cellHpRef.current[cIdx] - dmg);
+          cellHpRef.current[cIdx] = nextHp;
+          if (nextHp === 0) {
+            anyBroke = true;
+            graffitiRef.current[cIdx] = 0;
+            sphereRef.current?.triggerBreakEffect(cIdx, lDef.index);
+          } else {
+            sphereRef.current?.triggerTapImpact(cIdx, lDef.index);
+          }
+        }
+        if (anyBroke) {
+          soundEngine.playBreak(lDef.key);
+          triggerHaptic(18, prefs.hapticsEnabled);
+        } else if (!useChisel && !useShockwave) {
+          soundEngine.playTap(lDef.key);
+          triggerHaptic(8, prefs.hapticsEnabled);
+        } else {
+          triggerHaptic(16, prefs.hapticsEnabled);
+        }
+
+        const nextLayer = computeCurrentLayer(cellHpRef.current, curRound.coreHp);
+        sphereRef.current?.syncState(
+          cellHpRef.current,
+          graffitiRef.current,
+          curRound.layerMaxHp,
+          nextLayer,
+          curRound.coreHp,
+          curRound.coreMaxHp,
+          false,
+          activeStampsRef.current
+        );
+        refreshLayerRemaining(cellHpRef.current, nextLayer, curRound.coreHp);
+      }
+
+      stagedTapsRef.current.push({
+        cellIndex,
+        ts: now,
+        useChisel,
+        useShockwave,
+      });
+    },
+    [prefs.hapticsEnabled, pushToast, refreshLayerRemaining]
+  );
+
+  // One-tap quick power-up button handler (fires immediately on the front visible tile)
+  const fireQuickPowerUp = useCallback(
+    (kind: "chisel" | "shockwave") => {
+      soundEngine.unlock();
+      if (showOnboarding) {
+        setShowOnboarding(false);
+        markOnboardingSeen();
+      }
+      const curRound = roundRef.current;
+      if (offlinePractice) {
+        pushToast("Reconnect to use power-ups on the shared sphere.");
+        return;
+      }
+      if (curRound.status !== "active") {
+        pushToast("Waiting for an active round.");
+        return;
+      }
+      if (kind === "chisel" && chiselCharges <= 0) return;
+      if (kind === "shockwave" && shockwaveCharges <= 0) return;
+
+      if (mode !== "play") setMode("play");
+      const targetCell = sphereRef.current?.getFrontVisibleCell(curRound.currentLayer);
+      if (targetCell === null || targetCell === undefined) {
+        pushToast("Rotate the sphere to face an intact tile.");
+        return;
+      }
+      executeCellHit(targetCell, kind);
+    },
+    [chiselCharges, executeCellHit, mode, offlinePractice, pushToast, shockwaveCharges, showOnboarding]
+  );
+
+  // Main tap handler on the 3D sphere
   const handleCellTap = useCallback(
     async (cellIndex: number) => {
       soundEngine.unlock();
@@ -522,7 +885,8 @@ export default function Home() {
           nextPracticeLayer,
           practiceCoreHpRef.current,
           60,
-          false
+          false,
+          []
         );
         refreshLayerRemaining(pHp, nextPracticeLayer, practiceCoreHpRef.current);
         triggerHaptic(10, prefs.hapticsEnabled);
@@ -540,13 +904,12 @@ export default function Home() {
         return;
       }
 
-      // ---- PAINT MODE ----
+      // ---- PAINT MODE: STAMP PLACEMENT ----
       if (mode === "paint") {
         if (curRound.currentLayer >= SHELL_LAYERS.length || cellIndex >= TOTAL_SHELL_CELLS) {
-          pushToast("You cannot paint the Core.");
+          pushToast("You cannot place a stamp on the Core.");
           return;
         }
-
         if (paintTool === "stamp") {
           if (pendingStampStatus === "pending") {
             pushToast("Waiting for host to review your current stamp.");
@@ -556,168 +919,21 @@ export default function Home() {
             pushToast("Choose a PNG or JPEG image first.");
             return;
           }
-          const quantisedCells = quantiseStampOnCell(preparedStamp, cellIndex);
-          if (quantisedCells.length === 0) {
-            pushToast("Could not place stamp there.");
-            return;
-          }
-          soundEngine.playUiEvent("graffiti_stroke");
-          try {
-            const res = await fetch("/api/strata/stamp", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                deviceId,
-                centerCellIndex: cellIndex,
-                quantisedCells,
-                previewDataUrl: preparedStamp.previewDataUrl,
-              }),
-            });
-            const data = await res.json();
-            if (data.ok) {
-              setPendingStampStatus("pending");
-              setPreparedStamp(null);
-              pushToast("Waiting for host");
-            } else {
-              pushToast(data.error || "Could not upload stamp.");
-            }
-          } catch {
-            pushToast("Connection needed to upload a stamp.");
-          }
+          setStampTargetCell(cellIndex);
+          setStampCheckoutMode("choose");
           return;
         }
-
-        // Brush stroke (optimistic + queued)
-        const now = Date.now();
-        if (now - lastBrushLocalAtRef.current < BRUSH_COOLDOWN_MS) {
-          const left = Math.ceil((BRUSH_COOLDOWN_MS - (now - lastBrushLocalAtRef.current)) / 1000);
-          setBrushCooldownSec(left);
-          pushToast(`Brush ready in ${left}s`);
-          return;
-        }
-
-        const cells = getNearestCellsInLayer(cellIndex, Math.min(8, BRUSH_MAX_CELLS)).filter(
-          (c) => cellHpRef.current[c] > 0
-        );
-        if (cells.length === 0) return;
-
-        lastBrushLocalAtRef.current = now;
-        setBrushCooldownSec(Math.ceil(BRUSH_COOLDOWN_MS / 1000));
-
-        // Optimistically tint locally
-        for (const c of cells) {
-          graffitiRef.current[c] = selectedColor;
-        }
-        sphereRef.current?.syncState(
-          cellHpRef.current,
-          graffitiRef.current,
-          curRound.layerMaxHp,
-          curRound.currentLayer,
-          curRound.coreHp,
-          curRound.coreMaxHp,
-          false
-        );
-        soundEngine.playUiEvent("graffiti_stroke");
-        triggerHaptic(12, prefs.hapticsEnabled);
-
-        stagedPaintsRef.current.push({
-          cellIndex,
-          paletteIndex: selectedColor,
-          cells,
-        });
+        // Fallback single tap paint if paintDrag didn't consume
+        handleCellPaint(cellIndex);
         return;
       }
 
-      // ---- PLAY MODE (TAP) ----
-      const now = Date.now();
-      // Client-side 8 taps/sec rate guard (drop extras silently)
-      localRateTimesRef.current = localRateTimesRef.current.filter((t) => now - t < 1000);
-      if (localRateTimesRef.current.length >= MAX_TAPS_PER_SECOND) return;
-      localRateTimesRef.current.push(now);
-
-      // Optimistic combo + tap + coin update
-      if (now - localLastTapAtRef.current <= COMBO_WINDOW_MS) {
-        localComboRef.current += 1;
-      } else {
-        localComboRef.current = 1;
-      }
-      localLastTapAtRef.current = now;
-      setCombo(localComboRef.current);
-      setMyTaps((t) => {
-        const next = t + 1;
-        if (next % 5 === 0) setCoins((c) => c + 1);
-        return next;
-      });
-      const milestone = COMBO_MILESTONES[localComboRef.current];
-      if (milestone) {
-        setCoins((c) => c + milestone);
-        pushToast(`x${localComboRef.current}! +${milestone} coins`);
-      }
-
-      const surgeMult = curRound.surgeRemainingMs > 0 ? 2 : 1;
-
-      if (cellIndex === CORE_CELL_INDEX && curRound.currentLayer === 5) {
-        const dmg = (chiselCharges > 0 ? 5 : 1) * surgeMult;
-        if (chiselCharges > 0) setChiselCharges((c) => Math.max(0, c - 1));
-        const nextCoreHp = Math.max(0, curRound.coreHp - dmg);
-        setRound((r) => ({ ...r, coreHp: nextCoreHp }));
-        sphereRef.current?.triggerTapImpact(CORE_CELL_INDEX, 5);
-        soundEngine.playTap("core");
-        triggerHaptic(14, prefs.hapticsEnabled);
-      } else if (cellIndex < TOTAL_SHELL_CELLS && cellHpRef.current[cellIndex] > 0) {
-        const lDef = getLayerForCell(cellIndex);
-        let targetCells = [cellIndex];
-        let baseDmg = 1;
-        if (shockwaveCharges > 0) {
-          setShockwaveCharges((c) => Math.max(0, c - 1));
-          targetCells = getNearestCellsInLayer(cellIndex, 9).filter(
-            (c) => cellHpRef.current[c] > 0
-          );
-          baseDmg = 2;
-          sphereRef.current?.triggerShockwave(cellIndex);
-        } else if (chiselCharges > 0) {
-          setChiselCharges((c) => Math.max(0, c - 1));
-          baseDmg = 5;
-        }
-        const dmg = baseDmg * surgeMult;
-        let anyBroke = false;
-        for (const cIdx of targetCells) {
-          const nextHp = Math.max(0, cellHpRef.current[cIdx] - dmg);
-          cellHpRef.current[cIdx] = nextHp;
-          if (nextHp === 0) {
-            anyBroke = true;
-            graffitiRef.current[cIdx] = 0;
-            sphereRef.current?.triggerBreakEffect(cIdx, lDef.index);
-          } else {
-            sphereRef.current?.triggerTapImpact(cIdx, lDef.index);
-          }
-        }
-        if (anyBroke) {
-          soundEngine.playBreak(lDef.key);
-          triggerHaptic(18, prefs.hapticsEnabled);
-        } else {
-          soundEngine.playTap(lDef.key);
-          triggerHaptic(8, prefs.hapticsEnabled);
-        }
-
-        const nextLayer = computeCurrentLayer(cellHpRef.current, curRound.coreHp);
-        sphereRef.current?.syncState(
-          cellHpRef.current,
-          graffitiRef.current,
-          curRound.layerMaxHp,
-          nextLayer,
-          curRound.coreHp,
-          curRound.coreMaxHp,
-          false
-        );
-        refreshLayerRemaining(cellHpRef.current, nextLayer, curRound.coreHp);
-      }
-
-      stagedTapsRef.current.push({ cellIndex, ts: now });
+      // ---- PLAY MODE (NORMAL TAP) ----
+      executeCellHit(cellIndex, "none");
     },
     [
-      chiselCharges,
-      deviceId,
+      executeCellHit,
+      handleCellPaint,
       mode,
       offlinePractice,
       paintTool,
@@ -726,8 +942,6 @@ export default function Home() {
       preparedStamp,
       pushToast,
       refreshLayerRemaining,
-      selectedColor,
-      shockwaveCharges,
       showOnboarding,
     ]
   );
@@ -746,20 +960,19 @@ export default function Home() {
     Math.min(100, Math.round(((layerTotal - layerRemaining) / layerTotal) * 100))
   );
 
+  const hasQuickPowerups = chiselCharges > 0 || shockwaveCharges > 0;
+  const anyModalOpen = toolsOpen || profileOpen || settingsOpen || stampTargetCell !== null;
+
   return (
-    <div
-      className="relative w-full h-[100dvh] overflow-hidden select-none"
-      style={{
-        background:
-          "radial-gradient(circle at 50% 48%, rgba(28, 34, 52, 0.42) 0%, rgba(6, 7, 11, 1) 68%)",
-      }}
-    >
-      {/* Full-bleed 3D Sphere */}
+    <div className="relative w-full h-[100dvh] overflow-hidden select-none bg-[#060910]">
+      {/* Full-bleed 3D Sphere with layer-shifting radial background & drifting dust */}
       <div className="absolute inset-0">
         <SphereCanvas
           ref={sphereRef}
           onCellTap={handleCellTap}
-          interactive={!workshopOpen && !profileOpen && !settingsOpen}
+          onCellPaint={handleCellPaint}
+          paintDragEnabled={mode === "paint" && paintTool === "brush" && !anyModalOpen}
+          interactive={!anyModalOpen}
           liteMode={prefs.liteMode}
           reducedMotion={prefs.reducedMotion}
           surgeActive={round.surgeRemainingMs > 0}
@@ -772,13 +985,13 @@ export default function Home() {
       </div>
 
       {/* Top HUD */}
-      <header className="pointer-events-none fixed top-0 inset-x-0 z-20 px-4 pt-3.5 pb-2 max-w-xl mx-auto">
+      <header className="pointer-events-none fixed top-0 inset-x-0 z-20 px-4 pt-3 pb-2 max-w-xl mx-auto">
         <div className="flex items-center justify-between gap-2 pointer-events-auto">
           <div className="flex items-center gap-2 min-w-0">
             <button
               type="button"
               onClick={() => setProfileOpen(true)}
-              className="min-h-[48px] px-3.5 rounded-full strata-glass flex items-center gap-2 text-xs text-slate-200 hover:bg-white/10 transition max-w-[180px]"
+              className="min-h-[44px] px-3 rounded-full strata-glass flex items-center gap-2 text-xs text-slate-200 hover:bg-white/10 transition max-w-[160px]"
             >
               <User className="w-3.5 h-3.5 text-slate-400 shrink-0" />
               <span className="truncate font-medium">{nickname}</span>
@@ -800,9 +1013,9 @@ export default function Home() {
           <div className="flex items-center gap-1.5">
             <button
               type="button"
-              onClick={() => setWorkshopOpen(true)}
-              className="min-h-[48px] px-3.5 rounded-full strata-glass flex items-center gap-1.5 text-sm font-medium text-amber-300 tabular-nums hover:bg-white/10 transition"
-              aria-label="Coins and Workshop"
+              onClick={() => setToolsOpen(true)}
+              className="min-h-[44px] px-3 rounded-full strata-glass flex items-center gap-1.5 text-sm font-medium text-amber-300 tabular-nums hover:bg-white/10 transition"
+              aria-label="Coins and Tools"
             >
               <Coins className="w-4 h-4" />
               {coins}
@@ -812,7 +1025,7 @@ export default function Home() {
               type="button"
               onClick={() => updatePrefs({ soundEnabled: !prefs.soundEnabled })}
               aria-label={prefs.soundEnabled ? "Mute sound" : "Enable sound"}
-              className="tap-target rounded-full strata-glass flex items-center justify-center text-slate-300 hover:text-white transition"
+              className="min-w-[44px] min-h-[44px] rounded-full strata-glass flex items-center justify-center text-slate-300 hover:text-white transition"
             >
               {prefs.soundEnabled ? (
                 <Volume2 className="w-4 h-4" />
@@ -825,16 +1038,29 @@ export default function Home() {
               type="button"
               onClick={() => setSettingsOpen(true)}
               aria-label="Settings"
-              className="tap-target rounded-full strata-glass flex items-center justify-center text-slate-300 hover:text-white transition"
+              className="min-w-[44px] min-h-[44px] rounded-full strata-glass flex items-center justify-center text-slate-300 hover:text-white transition"
             >
               <Settings className="w-4 h-4" />
             </button>
           </div>
         </div>
 
+        {/* Brand wordmark + subtitle */}
+        <div className="mt-2 px-1 flex items-baseline justify-between gap-2">
+          <div className="flex items-baseline gap-2 min-w-0">
+            <h1 className="text-sm font-medium tracking-[0.22em] uppercase text-white">
+              Shar
+            </h1>
+            <p className="text-[11px] text-slate-400 truncate">
+              Shar means sphere in Russian.
+            </p>
+          </div>
+          {prefs.liteMode && <span className="text-[11px] text-slate-500">Lite</span>}
+        </div>
+
         {/* Slim layer progress bar & metadata */}
-        <div className="mt-3 px-1">
-          <div className="flex items-baseline justify-between text-xs mb-1.5">
+        <div className="mt-1.5 px-1">
+          <div className="flex items-baseline justify-between text-xs mb-1">
             <div className="flex items-center gap-2">
               <span
                 className="w-2 h-2 rounded-full"
@@ -869,14 +1095,13 @@ export default function Home() {
             />
           </div>
 
-          <div className="mt-1.5 flex items-center justify-between text-[11px] text-slate-400">
-            <span className="truncate max-w-[70%]">Prize: {round.prizeText}</span>
-            {prefs.liteMode && <span className="text-slate-500">Lite</span>}
+          <div className="mt-1 flex items-center justify-between text-[11px] text-slate-400">
+            <span className="truncate max-w-[85%]">Prize: {round.prizeText}</span>
           </div>
         </div>
 
-        {/* Active banners: Offline Practice / Crowd Surge / Owned Power-ups */}
-        <div className="mt-2 flex flex-wrap items-center justify-center gap-1.5">
+        {/* Active banners: Offline Practice / Crowd Surge */}
+        <div className="mt-1.5 flex flex-wrap items-center justify-center gap-1.5">
           {offlinePractice && (
             <div className="rounded-full bg-slate-900/90 border border-amber-400/35 px-3 py-1 text-xs text-amber-200 flex items-center gap-1.5">
               <WifiOff className="w-3.5 h-3.5" />
@@ -890,37 +1115,23 @@ export default function Home() {
               Crowd Surge by {round.surgeByNickname || "a player"} (2x damage)
             </div>
           )}
-
-          {chiselCharges > 0 && (
-            <span className="rounded-full strata-glass px-2.5 py-1 text-[11px] text-sky-200 flex items-center gap-1 tabular-nums">
-              <Hammer className="w-3 h-3 text-sky-300" />
-              Chisel x{chiselCharges}
-            </span>
-          )}
-
-          {shockwaveCharges > 0 && (
-            <span className="rounded-full strata-glass px-2.5 py-1 text-[11px] text-violet-200 flex items-center gap-1 tabular-nums">
-              <Waves className="w-3 h-3 text-violet-300" />
-              Shockwave x{shockwaveCharges}
-            </span>
-          )}
         </div>
       </header>
 
       {/* First-time Onboarding Line (fades after first tap) */}
       <div
-        className={`pointer-events-none fixed inset-x-0 bottom-36 z-20 flex justify-center px-6 transition-opacity duration-700 ${
+        className={`pointer-events-none fixed inset-x-0 bottom-40 z-20 flex justify-center px-6 transition-opacity duration-700 ${
           showOnboarding && round.status === "active" ? "opacity-100" : "opacity-0"
         }`}
       >
         <p className="rounded-full strata-glass px-4 py-2 text-xs sm:text-sm font-light text-slate-200 tracking-wide text-center">
-          Tap to break it. Everyone is on the same sphere.
+          Tap to break it. Drag to turn, pinch to zoom, double-tap outside to reset.
         </p>
       </div>
 
       {/* Floating Toast */}
       {toastText && (
-        <div className="pointer-events-none fixed top-32 inset-x-0 z-30 flex justify-center px-4">
+        <div className="pointer-events-none fixed top-36 inset-x-0 z-30 flex justify-center px-4">
           <div className="rounded-full bg-white text-slate-950 px-4 py-2 text-xs font-medium shadow-lg">
             {toastText}
           </div>
@@ -928,14 +1139,18 @@ export default function Home() {
       )}
 
       {/* Bottom Controls */}
-      <footer className="pointer-events-none fixed bottom-0 inset-x-0 z-20 px-4 pb-3 pt-2 max-w-xl mx-auto flex flex-col gap-2.5">
+      <footer className="pointer-events-none fixed bottom-0 inset-x-0 z-20 px-4 pb-3 pt-2 max-w-xl mx-auto flex flex-col gap-2">
         {mode === "paint" && (
           <GraffitiDrawer
             tool={paintTool}
             onToolChange={setPaintTool}
             selectedColor={selectedColor}
             onSelectColor={setSelectedColor}
-            brushCooldownSec={brushCooldownSec}
+            paintTank={paintTank}
+            paintNextRefillInMs={paintNextRefillInMs}
+            coins={coins}
+            refillBusy={refillBusy}
+            onRefillPaint={() => void handleRefillPaint()}
             preparedStamp={preparedStamp}
             onStampPrepared={setPreparedStamp}
             pendingStampStatus={pendingStampStatus}
@@ -946,6 +1161,38 @@ export default function Home() {
             }}
             onToast={pushToast}
           />
+        )}
+
+        {/* Quick one-tap owned power-up buttons directly above Play / Paint bar */}
+        {hasQuickPowerups && (
+          <div className="pointer-events-auto flex items-center justify-center gap-2">
+            {chiselCharges > 0 && (
+              <button
+                type="button"
+                onClick={() => fireQuickPowerUp("chisel")}
+                className="min-h-[48px] px-4 rounded-full bg-sky-400/20 hover:bg-sky-400/30 active:scale-95 border border-sky-300/40 text-sky-100 text-xs font-medium flex items-center gap-1.5 shadow-lg backdrop-blur-md transition tabular-nums"
+              >
+                <Hammer className="w-3.5 h-3.5 text-sky-300" />
+                <span>Chisel</span>
+                <span className="rounded-full bg-sky-300 text-slate-950 px-1.5 py-0.5 text-[10px] font-semibold">
+                  {chiselCharges}
+                </span>
+              </button>
+            )}
+            {shockwaveCharges > 0 && (
+              <button
+                type="button"
+                onClick={() => fireQuickPowerUp("shockwave")}
+                className="min-h-[48px] px-4 rounded-full bg-violet-400/20 hover:bg-violet-400/30 active:scale-95 border border-violet-300/40 text-violet-100 text-xs font-medium flex items-center gap-1.5 shadow-lg backdrop-blur-md transition tabular-nums"
+              >
+                <Waves className="w-3.5 h-3.5 text-violet-300" />
+                <span>Shockwave</span>
+                <span className="rounded-full bg-violet-300 text-slate-950 px-1.5 py-0.5 text-[10px] font-semibold">
+                  {shockwaveCharges}
+                </span>
+              </button>
+            )}
+          </div>
         )}
 
         <div className="pointer-events-auto flex items-center justify-between gap-2.5">
@@ -977,32 +1224,149 @@ export default function Home() {
             </button>
           </div>
 
-          {/* Workshop Button */}
+          {/* Tools Button */}
           <button
             type="button"
             onClick={() => {
               soundEngine.unlock();
-              setWorkshopOpen(true);
+              setToolsOpen(true);
             }}
             className="flex-1 min-h-[56px] rounded-2xl strata-glass border-amber-400/25 hover:bg-white/10 px-4 flex items-center justify-center gap-2 text-sm font-medium text-white transition"
           >
             <Wrench className="w-4 h-4 text-amber-300" />
-            Workshop
+            Tools
           </button>
         </div>
 
-        <div className="pointer-events-auto flex items-center justify-between px-1 text-[11px] text-slate-500">
-          <span>Sound effects made with Mirelo</span>
-          <Link href="/about" className="hover:text-slate-300 underline underline-offset-2">
-            About & charity
-          </Link>
+        <div className="pointer-events-auto flex items-center justify-between gap-3 px-1 text-[11px] text-slate-500">
+          <span className="truncate">Sound effects made with Mirelo</span>
+          <div className="flex items-center gap-3 shrink-0">
+            <Link href="/about" className="hover:text-slate-300 underline underline-offset-2">
+              About & charity
+            </Link>
+            <Link href="/host" className="hover:text-slate-300 underline underline-offset-2">
+              Host
+            </Link>
+          </div>
         </div>
       </footer>
 
+      {/* Single-tile Stamp Payment / Demo Checkout Modal */}
+      {stampTargetCell !== null && preparedStamp && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs">
+          <div className="w-full max-w-sm rounded-3xl strata-glass border border-white/15 p-5 shadow-2xl">
+            {stampCheckoutMode === "choose" ? (
+              <>
+                <div className="flex items-center gap-3.5">
+                  <div
+                    className="w-16 h-16 bg-white/10 p-0.5 shrink-0 flex items-center justify-center"
+                    style={HEX_CLIP_STYLE}
+                  >
+                    <img
+                      src={preparedStamp.previewDataUrl}
+                      alt="Stamp preview"
+                      className="w-full h-full object-cover"
+                      style={HEX_CLIP_STYLE}
+                    />
+                  </div>
+                  <div className="min-w-0">
+                    <h3 className="text-base font-medium text-white">Place tile stamp</h3>
+                    <p className="text-xs text-slate-400 mt-0.5">
+                      Covers 1 tile on {currentLayerDef.name} at full detail until broken.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="mt-4 rounded-2xl bg-white/5 border border-white/10 p-3 text-xs text-slate-300 space-y-1">
+                  <p>
+                    Sent to the host approval queue before appearing live for everyone.
+                  </p>
+                  <p className="text-slate-400">
+                    Coin stamps are refunded if rejected and add {formatGbp(COIN_SPONSOR_MATCH_PENCE)} ({SPONSOR_MATCH_LABEL}).
+                  </p>
+                  <p className="text-emerald-300/90">
+                    Paid demo option ({formatGbp(STAMP_PRICE_PENCE)}) gives {STAMP_CHARITY_PERCENT}% ({formatGbp(STAMP_CHARITY_PENCE)}) to charity.
+                  </p>
+                </div>
+
+                <div className="mt-4 grid grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    disabled={stampBusy || coins < STAMP_COIN_COST}
+                    onClick={() => void submitSingleTileStamp("coins")}
+                    className="min-h-[48px] rounded-xl bg-white/10 hover:bg-white/15 text-white text-xs font-medium disabled:opacity-40 flex items-center justify-center gap-1.5"
+                  >
+                    <Coins className="w-3.5 h-3.5 text-amber-300" />
+                    {coins >= STAMP_COIN_COST
+                      ? `${STAMP_COIN_COST} coins`
+                      : `Need ${STAMP_COIN_COST} coins`}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={stampBusy}
+                    onClick={() => setStampCheckoutMode("demo_confirm")}
+                    className="min-h-[48px] rounded-xl bg-amber-400/20 hover:bg-amber-400/30 border border-amber-400/35 text-amber-200 text-xs font-medium flex items-center justify-center gap-1.5"
+                  >
+                    <Zap className="w-3.5 h-3.5" />
+                    {formatGbp(STAMP_PRICE_PENCE)} (demo)
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setStampTargetCell(null)}
+                  className="mt-2.5 w-full min-h-[44px] rounded-xl bg-white/5 hover:bg-white/10 text-xs text-slate-300"
+                >
+                  Cancel
+                </button>
+              </>
+            ) : (
+              <>
+                <div className="inline-flex items-center gap-1.5 rounded-full bg-amber-500/15 border border-amber-400/30 px-3 py-1 text-xs font-medium text-amber-300 mb-3">
+                  Demo mode: no real payment is taken
+                </div>
+                <h3 className="text-lg font-medium text-white">Tile Stamp (1 tile)</h3>
+                <p className="text-xs text-slate-400 mt-1">
+                  Cropped to the hexagon tile shape and shown at full detail after host approval.
+                </p>
+
+                <div className="mt-4 rounded-2xl bg-white/5 border border-white/10 p-3.5 space-y-1.5 text-sm">
+                  <p className="text-slate-100 font-medium">
+                    {formatGbp(STAMP_PRICE_PENCE)}: {formatGbp(STAMP_CHARITY_PENCE)} goes to charity ({STAMP_CHARITY_PERCENT}%)
+                  </p>
+                  <p className="text-xs text-slate-400">Beneficiary: {round.charityName}</p>
+                  <p className="text-[11px] text-slate-400">
+                    If the host rejects a paid demo stamp, it shows "Not approved".
+                  </p>
+                </div>
+
+                <div className="mt-5 grid grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setStampCheckoutMode("choose")}
+                    className="min-h-[48px] rounded-xl bg-white/10 hover:bg-white/15 text-sm text-slate-200"
+                  >
+                    Back
+                  </button>
+                  <button
+                    type="button"
+                    disabled={stampBusy}
+                    onClick={() => void submitSingleTileStamp("demo_paid")}
+                    className="min-h-[48px] rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-sm font-semibold disabled:opacity-50"
+                  >
+                    {stampBusy ? "Placing..." : "Pay (demo)"}
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Modals & Sheets */}
       <WorkshopSheet
-        open={workshopOpen}
-        onClose={() => setWorkshopOpen(false)}
+        open={toolsOpen}
+        onClose={() => setToolsOpen(false)}
         deviceId={deviceId}
         coins={coins}
         chiselCharges={chiselCharges}

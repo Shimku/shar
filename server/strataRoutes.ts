@@ -15,6 +15,7 @@ import {
   getGameState,
   getHostDashboard,
   getKindLinkInfo,
+  getStampImageBinary,
   hostCreateNewRound,
   hostForceNextLayer,
   hostMarkPrizeDelivered,
@@ -28,6 +29,7 @@ import {
   listSoundSlots,
   processBatch,
   recordMetricLatency,
+  refillPaintTank,
   reportNickname,
   reviewStamp,
   setWinnerPrizeChoice,
@@ -322,14 +324,28 @@ export function registerStrataRoutes(app: Express) {
   );
 
   // Graffiti Stamp submission
+  // Paint tank refill (15 coins + 1p sponsor match)
+  app.post(
+    "/api/strata/paint/refill",
+    withLatencyTracking(async (req, res) => {
+      const { deviceId } = req.body || {};
+      if (typeof deviceId !== "string" || !deviceId.trim()) {
+        res.status(400).json({ ok: false, error: "Missing deviceId." });
+        return;
+      }
+      const out = await refillPaintTank(deviceId.slice(0, 64));
+      res.status(out.ok ? 200 : 400).json(out);
+    })
+  );
+
+  // Single-tile Stamp submission (20 coins or 0.49 GBP demo)
   app.post(
     "/api/strata/stamp",
     withLatencyTracking(async (req, res) => {
-      const { deviceId, centerCellIndex, quantisedCells, previewDataUrl } = req.body || {};
+      const { deviceId, centerCellIndex, quantisedCells, previewDataUrl, method } = req.body || {};
       if (
         typeof deviceId !== "string" ||
         typeof centerCellIndex !== "number" ||
-        !Array.isArray(quantisedCells) ||
         typeof previewDataUrl !== "string"
       ) {
         res.status(400).json({ ok: false, error: "Invalid stamp payload." });
@@ -338,10 +354,32 @@ export function registerStrataRoutes(app: Express) {
       const out = await submitStamp({
         deviceId: deviceId.slice(0, 64),
         centerCellIndex,
-        quantisedCells,
+        quantisedCells: Array.isArray(quantisedCells) ? quantisedCells : [],
         previewDataUrl,
+        method: method === "demo_paid" ? "demo_paid" : "coins",
       });
       res.status(out.ok ? 200 : 400).json(out);
+    })
+  );
+
+  // Serve approved single-tile stamp image as binary PNG/JPEG (cached)
+  app.get(
+    "/api/strata/stamps/:id/image",
+    withLatencyTracking(async (req, res) => {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).end();
+        return;
+      }
+      const img = await getStampImageBinary(id);
+      if (!img) {
+        res.status(404).end();
+        return;
+      }
+      res
+        .set("Content-Type", img.mimeType)
+        .set("Cache-Control", "public, max-age=86400")
+        .send(img.buffer);
     })
   );
 
@@ -579,7 +617,7 @@ export function registerStrataRoutes(app: Express) {
       const csv = await exportRoundSummaryCsv();
       res
         .set("Content-Type", "text/csv; charset=utf-8")
-        .set("Content-Disposition", 'attachment; filename="strata-round-summary.csv"')
+        .set("Content-Disposition", 'attachment; filename="shar-round-summary.csv"')
         .send(csv);
     })
   );

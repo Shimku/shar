@@ -1,10 +1,17 @@
 import crypto from "crypto";
-import { POWERUP_MAP, type PowerUpDef } from "../shared/strata";
+import {
+  POWERUP_MAP,
+  STAMP_CHARITY_PENCE,
+  STAMP_PRICE_PENCE,
+  type PowerUpDef,
+} from "../shared/strata";
+
+export type PurchasableItemId = PowerUpDef["id"] | "stamp";
 
 export interface PaymentIntentInput {
   roundId: number;
   deviceId: string;
-  powerupId: PowerUpDef["id"];
+  powerupId: PurchasableItemId;
 }
 
 export interface PaymentResult {
@@ -29,6 +36,16 @@ class DemoPaymentAdapter implements PaymentAdapter {
   readonly mode = "demo" as const;
 
   async charge(input: PaymentIntentInput): Promise<PaymentResult> {
+    if (input.powerupId === "stamp") {
+      return {
+        ok: true,
+        provider: "demo",
+        providerRef: `demo_${crypto.randomBytes(6).toString("hex")}`,
+        paidPence: STAMP_PRICE_PENCE,
+        charityPence: STAMP_CHARITY_PENCE,
+        isDemo: true,
+      };
+    }
     const def = POWERUP_MAP[input.powerupId];
     return {
       ok: true,

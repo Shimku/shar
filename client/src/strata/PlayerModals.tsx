@@ -322,13 +322,13 @@ export function SettingsModal({
           />
           <ToggleRow
             label="Reduced motion"
-            desc="Disables screen shake and automatic spin"
+            desc="Disables screen shake and drifting dust"
             checked={prefs.reducedMotion}
             onChange={(reducedMotion) => onUpdatePrefs({ reducedMotion })}
           />
           <ToggleRow
             label="Lite mode"
-            desc="Fewer particles and no glow. Keeps graffiti visible."
+            desc="Fewer particles and simpler backdrop. Keeps paint and stamps visible."
             checked={prefs.liteMode}
             onChange={(liteMode) => onUpdatePrefs({ liteMode })}
           />
@@ -500,7 +500,7 @@ export function CoreRevealOverlay({
             ) : (
               <>
                 <h2 className="text-2xl font-light tracking-tight text-white">
-                  Thank you for breaking Strata
+                  Thank you for breaking Shar
                 </h2>
                 <p className="text-sm text-amber-200/90 mt-2">
                   {winner.nickname || "A player"} broke the core

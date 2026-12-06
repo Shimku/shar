@@ -18,12 +18,13 @@ export interface StrataPrefs {
 export interface QueuedTap {
   cellIndex: number;
   ts: number;
+  useChisel?: boolean;
+  useShockwave?: boolean;
 }
 
 export interface QueuedPaintStroke {
   cellIndex: number;
   paletteIndex: number;
-  cells: number[];
 }
 
 export interface PendingBatchPayload {

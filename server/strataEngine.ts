@@ -19,11 +19,9 @@ import {
   type StrataRound,
 } from "../drizzle/schema";
 import {
-  BRUSH_COOLDOWN_MS,
-  BRUSH_MAX_CELLS,
-  BRUSH_MAX_PER_MINUTE,
   CHISEL_CHARGES_PER_BUY,
   CHISEL_DAMAGE,
+  COIN_SPONSOR_MATCH_PENCE,
   COMBO_MILESTONES,
   COMBO_WINDOW_MS,
   CORE_CELL_INDEX,
@@ -33,10 +31,13 @@ import {
   KIND_PROMPTS,
   MAX_TAPS_PER_SECOND,
   ODD_COOLDOWN_MS,
+  PAINT_REFILL_COIN_COST,
+  PAINT_TANK_MAX,
   POWERUP_MAP,
   SHELL_LAYERS,
   SHOCKWAVE_RING_COUNT,
-  STAMP_MAX_CELLS,
+  SPONSOR_MATCH_LABEL,
+  STAMP_COIN_COST,
   SURGE_DURATION_MS,
   TAPS_PER_COIN,
   TOTAL_SHELL_CELLS,
@@ -44,6 +45,7 @@ import {
   computeAutoBalance,
   computeCurrentLayer,
   computeDemoDefaultBalance,
+  computeRefilledPaintTank,
   createEmptyGraffiti,
   createInitialCellHp,
   generateClaimCode,
@@ -123,7 +125,14 @@ export async function ensureCurrentRound(): Promise<StrataRound> {
     .orderBy(desc(strataRounds.id))
     .limit(1);
 
-  if (existing.length > 0) return existing[0];
+  if (existing.length > 0) {
+    const byteLen = Buffer.from(existing[0].cellHpB64, "base64").length;
+    if (byteLen === TOTAL_SHELL_CELLS) return existing[0];
+    await db
+      .update(strataRounds)
+      .set({ isCurrent: false })
+      .where(eq(strataRounds.id, existing[0].id));
+  }
 
   // Seed initial demo round cleanly (1x base HP so first tap breaks Glass immediately)
   const bal = computeDemoDefaultBalance();
@@ -197,6 +206,8 @@ export async function ensurePlayer(
       deviceId,
       nickname,
       pendingToastsJson: "[]",
+      paintTank: PAINT_TANK_MAX,
+      paintTankUpdatedAt: now,
       isSim,
       lastSeenAt: now,
     });
@@ -249,6 +260,72 @@ export async function getCharityTotalPence(roundId?: number): Promise<number> {
         .from(strataPurchases);
   const res = await query;
   return Number(res[0]?.total ?? 0);
+}
+
+export interface ActiveStampItem {
+  id: number;
+  cellIndex: number;
+  layerIndex: number;
+  nickname: string;
+  imageUrl: string;
+}
+
+export async function getActiveStampsForRound(
+  roundId: number,
+  cellHpB64: string
+): Promise<ActiveStampItem[]> {
+  const db = await requireDb();
+  const rows = await db
+    .select({
+      id: strataStamps.id,
+      centerCellIndex: strataStamps.centerCellIndex,
+      layerIndex: strataStamps.layerIndex,
+      nickname: strataStamps.nickname,
+    })
+    .from(strataStamps)
+    .where(and(eq(strataStamps.roundId, roundId), eq(strataStamps.status, "approved")))
+    .orderBy(strataStamps.id);
+
+  if (rows.length === 0) return [];
+  const cellHp = base64ToUint8(cellHpB64);
+  const byCell = new Map<number, ActiveStampItem>();
+  for (const r of rows) {
+    if (
+      r.centerCellIndex >= 0 &&
+      r.centerCellIndex < TOTAL_SHELL_CELLS &&
+      cellHp[r.centerCellIndex] > 0
+    ) {
+      byCell.set(r.centerCellIndex, {
+        id: r.id,
+        cellIndex: r.centerCellIndex,
+        layerIndex: r.layerIndex,
+        nickname: r.nickname,
+        imageUrl: `/api/strata/stamps/${r.id}/image`,
+      });
+    }
+  }
+  return Array.from(byCell.values());
+}
+
+export async function getStampImageBinary(
+  stampId: number
+): Promise<{ mimeType: string; buffer: Buffer } | null> {
+  const db = await requireDb();
+  const rows = await db
+    .select({
+      status: strataStamps.status,
+      previewDataUrl: strataStamps.previewDataUrl,
+    })
+    .from(strataStamps)
+    .where(eq(strataStamps.id, stampId))
+    .limit(1);
+  if (rows.length === 0) return null;
+  const row = rows[0];
+  if (row.status !== "approved" || !row.previewDataUrl) return null;
+  const match = /^data:(image\/(?:png|jpeg|jpg));base64,(.+)$/i.exec(row.previewDataUrl);
+  if (!match) return null;
+  const mimeType = match[1].toLowerCase() === "image/jpg" ? "image/jpeg" : match[1].toLowerCase();
+  return { mimeType, buffer: Buffer.from(match[2], "base64") };
 }
 
 /**
@@ -536,6 +613,9 @@ export async function getGameState(opts: {
     bestCombo: number;
     chiselCharges: number;
     shockwaveCharges: number;
+    paintTank: number;
+    paintTankMax: number;
+    paintNextRefillInMs: number;
     oddOneOutStreak: number;
     oddCooldownRemainingMs: number;
     isRemoved: boolean;
@@ -574,6 +654,12 @@ export async function getGameState(opts: {
         ? ODD_COOLDOWN_MS - oddElapsed
         : 0;
 
+    const tankState = computeRefilledPaintTank(
+      player.paintTank,
+      Number(player.paintTankUpdatedAt || 0),
+      now
+    );
+
     playerData = {
       deviceId: player.deviceId,
       nickname: player.nickname,
@@ -583,6 +669,9 @@ export async function getGameState(opts: {
       bestCombo: player.bestCombo,
       chiselCharges: player.chiselCharges,
       shockwaveCharges: player.shockwaveCharges,
+      paintTank: tankState.tank,
+      paintTankMax: PAINT_TANK_MAX,
+      paintNextRefillInMs: tankState.nextRefillInMs,
       oddOneOutStreak: player.oddOneOutStreak,
       oddCooldownRemainingMs,
       isRemoved: player.isRemoved,
@@ -591,7 +680,10 @@ export async function getGameState(opts: {
     };
   }
 
-  const charityTotalPence = await getCharityTotalPence();
+  const [charityTotalPence, activeStamps] = await Promise.all([
+    getCharityTotalPence(),
+    getActiveStampsForRound(round.id, round.cellHpB64),
+  ]);
   const surgeRemainingMs = Math.max(0, Number(round.surgeEndsAt || 0) - now);
 
   const base = {
@@ -624,6 +716,7 @@ export async function getGameState(opts: {
           : null,
     },
     sync,
+    activeStamps,
     charityTotalPence,
     player: playerData,
   };
@@ -704,12 +797,13 @@ export async function getGameState(opts: {
 export interface BatchTapInput {
   cellIndex: number;
   ts?: number;
+  useChisel?: boolean;
+  useShockwave?: boolean;
 }
 
 export interface BatchPaintInput {
   cellIndex: number;
   paletteIndex: number;
-  cells?: number[];
 }
 
 export interface ProcessBatchInput {
@@ -817,10 +911,13 @@ export async function processBatch(input: ProcessBatchInput) {
     let pRateCount = player.rateWindowTaps;
     let pChisel = player.chiselCharges;
     let pShockwave = player.shockwaveCharges;
-    let pLastBrushAt = Number(player.lastBrushAt || 0);
-    let pBrushTimestamps = parseJsonSafe<number[]>(player.brushTimestampsJson, []).filter(
-      (ts) => now - ts < 60_000
+    const refilledTank = computeRefilledPaintTank(
+      player.paintTank,
+      Number(player.paintTankUpdatedAt || 0),
+      now
     );
+    let pPaintTank = refilledTank.tank;
+    let pPaintTankUpdatedAt = refilledTank.updatedAt;
 
     const immediateToasts = parseJsonSafe<string[]>(player.pendingToastsJson, []);
     const hpChangesMap = new Map<number, number>();
@@ -888,13 +985,13 @@ export async function processBatch(input: ProcessBatchInput) {
           let baseDmg = 1;
           let targetCells = [idx];
 
-          if (pShockwave > 0) {
+          if (pShockwave > 0 && tap.useShockwave !== false) {
             pShockwave -= 1;
             const ring = getNearestCellsInLayer(idx, SHOCKWAVE_RING_COUNT + 1);
             targetCells = ring.filter((c) => cellHp[c] > 0);
             shockwaveCells.push(...targetCells);
             baseDmg = 2; // Shockwave deals solid ring damage
-          } else if (pChisel > 0) {
+          } else if (pChisel > 0 && tap.useChisel !== false) {
             pChisel -= 1;
             baseDmg = CHISEL_DAMAGE;
           }
@@ -937,10 +1034,10 @@ export async function processBatch(input: ProcessBatchInput) {
         }
       } else if (currentLayer === 5 && coreHp > 0) {
         let baseDmg = 1;
-        if (pShockwave > 0) {
+        if (pShockwave > 0 && tap.useShockwave !== false) {
           pShockwave -= 1;
           baseDmg = 6;
-        } else if (pChisel > 0) {
+        } else if (pChisel > 0 && tap.useChisel !== false) {
           pChisel -= 1;
           baseDmg = CHISEL_DAMAGE;
         }
@@ -966,39 +1063,35 @@ export async function processBatch(input: ProcessBatchInput) {
     }
 
     // Process graffiti brush strokes
-    const paintStrokes = Array.isArray(input.paintStrokes) ? input.paintStrokes.slice(0, 4) : [];
+    // Process single-tile paint dabs (one tile per dab, free 20-tile refilling tank; painting never breaks tiles)
+    const paintStrokes = Array.isArray(input.paintStrokes) ? input.paintStrokes.slice(0, 24) : [];
+    let paintedInBatch = 0;
+    let sentEmptyTankToast = false;
+    let sentShareCapToast = false;
     for (const stroke of paintStrokes) {
       if (status !== "active" || currentLayer >= SHELL_LAYERS.length) break;
       const paletteIndex = Math.max(0, Math.min(16, Math.round(stroke.paletteIndex)));
-
-      // Rate checks: 6s cooldown & 8 strokes/min
-      if (pLastBrushAt > 0 && now - pLastBrushAt < BRUSH_COOLDOWN_MS) {
-        immediateToasts.push("Brush cooling down. Wait a few seconds.");
-        continue;
-      }
-      if (pBrushTimestamps.length >= BRUSH_MAX_PER_MINUTE) {
-        immediateToasts.push("Brush limit reached. Try again in a moment.");
-        continue;
-      }
-
+      const c = stroke.cellIndex;
       const layer = SHELL_LAYERS[currentLayer];
-      const rawCells =
-        Array.isArray(stroke.cells) && stroke.cells.length > 0
-          ? stroke.cells.slice(0, BRUSH_MAX_CELLS)
-          : getNearestCellsInLayer(stroke.cellIndex, Math.min(8, BRUSH_MAX_CELLS));
+      if (
+        !Number.isInteger(c) ||
+        c < layer.startIndex ||
+        c >= layer.startIndex + layer.cellCount ||
+        cellHp[c] <= 0
+      ) {
+        continue;
+      }
 
-      const validCells = rawCells.filter(
-        (c) =>
-          Number.isInteger(c) &&
-          c >= layer.startIndex &&
-          c < layer.startIndex + layer.cellCount &&
-          cellHp[c] > 0
-      );
-
-      if (validCells.length === 0) continue;
+      if (graffiti[c] === paletteIndex) continue;
 
       if (paletteIndex > 0) {
-        // Check 20% coverage cap on current layer
+        if (pPaintTank <= 0) {
+          if (!sentEmptyTankToast) {
+            immediateToasts.push("Paint tank empty. Wait 3s or refill for 15 coins.");
+            sentEmptyTankToast = true;
+          }
+          continue;
+        }
         let ownedInLayer = 0;
         for (let k = layer.startIndex; k < layer.startIndex + layer.cellCount; k++) {
           if (graffiti[k] > 0 && graffitiOwners[String(k)] === player.deviceId) {
@@ -1006,41 +1099,37 @@ export async function processBatch(input: ProcessBatchInput) {
           }
         }
         const maxAllowed = Math.floor(layer.cellCount * GRAFFITI_PLAYER_SHARE_CAP);
-        let newOwned = 0;
-        for (const c of validCells) {
-          if (graffitiOwners[String(c)] !== player.deviceId) newOwned++;
-        }
-        if (ownedInLayer + newOwned > maxAllowed) {
-          immediateToasts.push("Give someone else a turn");
+        if (graffitiOwners[String(c)] !== player.deviceId && ownedInLayer + 1 > maxAllowed) {
+          if (!sentShareCapToast) {
+            immediateToasts.push("Give someone else a turn");
+            sentShareCapToast = true;
+          }
           continue;
         }
-      }
-
-      let paintedCount = 0;
-      for (const c of validCells) {
+        if (pPaintTank === PAINT_TANK_MAX) {
+          pPaintTankUpdatedAt = now;
+        }
+        pPaintTank = Math.max(0, pPaintTank - 1);
         graffiti[c] = paletteIndex;
-        if (paletteIndex === 0) {
-          delete graffitiOwners[String(c)];
-        } else {
-          graffitiOwners[String(c)] = player.deviceId;
-        }
-        paintChangesMap.set(c, paletteIndex);
-        paintedCount++;
-        stateMutated = true;
+        graffitiOwners[String(c)] = player.deviceId;
+        paintedInBatch++;
+      } else {
+        // Eraser is always free and does not consume paint tank
+        graffiti[c] = 0;
+        delete graffitiOwners[String(c)];
       }
+      paintChangesMap.set(c, paletteIndex);
+      stateMutated = true;
+    }
 
-      if (paintedCount > 0) {
-        pLastBrushAt = now;
-        pBrushTimestamps.push(now);
-        if (paletteIndex > 0 && paintedCount >= 4) {
-          await tx.insert(strataEvents).values({
-            roundId: round.id,
-            kind: "paint",
-            message: `${player.nickname} painted the ${layer.name}`,
-            actorNickname: player.nickname,
-          });
-        }
-      }
+    if (paintedInBatch >= 3 && currentLayer < SHELL_LAYERS.length) {
+      const layer = SHELL_LAYERS[currentLayer];
+      await tx.insert(strataEvents).values({
+        roundId: round.id,
+        kind: "paint",
+        message: `${player.nickname} painted the ${layer.name}`,
+        actorNickname: player.nickname,
+      });
     }
 
     let nextVersion = round.version;
@@ -1101,8 +1190,8 @@ export async function processBatch(input: ProcessBatchInput) {
         rateWindowTaps: pRateCount,
         chiselCharges: pChisel,
         shockwaveCharges: pShockwave,
-        lastBrushAt: pLastBrushAt,
-        brushTimestampsJson: JSON.stringify(pBrushTimestamps.slice(-16)),
+        paintTank: pPaintTank,
+        paintTankUpdatedAt: pPaintTankUpdatedAt,
         pendingToastsJson: "[]",
         lastSeenAt: now,
       })
@@ -1136,6 +1225,8 @@ export async function processBatch(input: ProcessBatchInput) {
       lastTapAt: pLastTapAt,
       chiselCharges: pChisel,
       shockwaveCharges: pShockwave,
+      paintTank: pPaintTank,
+      paintTankUpdatedAt: pPaintTankUpdatedAt,
     };
 
     return {
@@ -1151,11 +1242,17 @@ export async function processBatch(input: ProcessBatchInput) {
 
   const effectiveSince =
     input.roundId && input.roundId !== result.round.id ? undefined : input.sinceVersion;
-  const [sync, charityTotalPence] = await Promise.all([
+  const [sync, charityTotalPence, activeStamps] = await Promise.all([
     buildSyncPayload(result.round, effectiveSince),
     getCharityTotalPence(),
+    getActiveStampsForRound(result.round.id, result.round.cellHpB64),
   ]);
   const surgeRemainingMs = Math.max(0, Number(result.round.surgeEndsAt || 0) - Date.now());
+  const tankAfter = computeRefilledPaintTank(
+    result.player.paintTank,
+    Number(result.player.paintTankUpdatedAt || 0),
+    Date.now()
+  );
 
   return {
     ok: true,
@@ -1190,6 +1287,7 @@ export async function processBatch(input: ProcessBatchInput) {
           : null,
     },
     sync,
+    activeStamps,
     charityTotalPence,
     player: {
       deviceId: result.player.deviceId,
@@ -1200,6 +1298,9 @@ export async function processBatch(input: ProcessBatchInput) {
       bestCombo: result.player.bestCombo,
       chiselCharges: result.player.chiselCharges,
       shockwaveCharges: result.player.shockwaveCharges,
+      paintTank: tankAfter.tank,
+      paintTankMax: PAINT_TANK_MAX,
+      paintNextRefillInMs: tankAfter.nextRefillInMs,
       oddOneOutStreak: result.player.oddOneOutStreak,
       isRemoved: result.player.isRemoved,
       toasts: result.toasts,
@@ -1371,7 +1472,13 @@ export async function buyPowerUp(
       paymentMethod: method,
       coinsSpent: method === "coins" ? def.coinCost : 0,
       paidPence: paymentRes ? paymentRes.paidPence : 0,
-      charityPence: paymentRes ? paymentRes.charityPence : 0,
+      charityPence:
+        method === "coins"
+          ? COIN_SPONSOR_MATCH_PENCE
+          : paymentRes
+          ? paymentRes.charityPence
+          : 0,
+      charitySource: method === "coins" ? SPONSOR_MATCH_LABEL : "Demo payment",
       providerRef: paymentRes ? paymentRes.providerRef : null,
     });
 
@@ -1597,7 +1704,7 @@ export async function createKindLink(deviceId: string, promptIndex?: number) {
     token,
     promptText,
     shareMessage:
-      "I am playing Strata at a game jam and thought of you. Open this, it takes 5 seconds:",
+      "I am playing Shar at a game jam and thought of you. Open this, it takes 5 seconds:",
   };
 }
 
@@ -1661,7 +1768,7 @@ export async function claimKindLink(token: string, claimerDeviceId: string) {
         alreadyClaimed: true,
         friendCoins: 0,
         senderCredited: false,
-        message: "You already tapped this link. Welcome back to Strata.",
+        message: "You already tapped this link. Welcome back to Shar.",
       };
     }
 
@@ -1828,14 +1935,92 @@ export async function claimKindHonour(deviceId: string) {
 }
 
 // ============================================================================
-// GRAFFITI STAMPS (PENDING HOST APPROVAL)
+// PAINT TANK REFILL (15 COINS + 1P SPONSOR MATCH)
+// ============================================================================
+
+export async function refillPaintTank(deviceId: string) {
+  const db = await requireDb();
+  const currentRound = await ensureCurrentRound();
+  const now = Date.now();
+
+  return db.transaction(async (tx) => {
+    let pRows = await tx
+      .select()
+      .from(strataPlayers)
+      .where(and(eq(strataPlayers.roundId, currentRound.id), eq(strataPlayers.deviceId, deviceId)))
+      .for("update");
+
+    if (pRows.length === 0) {
+      await tx.insert(strataPlayers).values({
+        roundId: currentRound.id,
+        deviceId,
+        nickname: generateFriendlyNickname(),
+        paintTank: PAINT_TANK_MAX,
+        paintTankUpdatedAt: now,
+        pendingToastsJson: "[]",
+        lastSeenAt: now,
+      });
+      pRows = await tx
+        .select()
+        .from(strataPlayers)
+        .where(and(eq(strataPlayers.roundId, currentRound.id), eq(strataPlayers.deviceId, deviceId)))
+        .for("update");
+    }
+
+    const player = pRows[0];
+    if (player.coins < PAINT_REFILL_COIN_COST) {
+      return { ok: false, error: `You need ${PAINT_REFILL_COIN_COST} coins to refill paint.` };
+    }
+
+    const nextCoins = player.coins - PAINT_REFILL_COIN_COST;
+    await tx
+      .update(strataPlayers)
+      .set({
+        coins: nextCoins,
+        paintTank: PAINT_TANK_MAX,
+        paintTankUpdatedAt: now,
+        lastSeenAt: now,
+      })
+      .where(eq(strataPlayers.id, player.id));
+
+    await tx.insert(strataPurchases).values({
+      roundId: currentRound.id,
+      deviceId: player.deviceId,
+      nickname: player.nickname,
+      powerupId: "paint_refill",
+      paymentMethod: "coins",
+      coinsSpent: PAINT_REFILL_COIN_COST,
+      paidPence: 0,
+      charityPence: COIN_SPONSOR_MATCH_PENCE,
+      charitySource: SPONSOR_MATCH_LABEL,
+      providerRef: null,
+    });
+
+    const totalCharityRows = await tx
+      .select({ total: sql<number>`COALESCE(SUM(${strataPurchases.charityPence}), 0)` })
+      .from(strataPurchases);
+
+    return {
+      ok: true,
+      coins: nextCoins,
+      paintTank: PAINT_TANK_MAX,
+      paintTankMax: PAINT_TANK_MAX,
+      paintNextRefillInMs: 0,
+      charityTotalPence: Number(totalCharityRows[0]?.total ?? 0),
+    };
+  });
+}
+
+// ============================================================================
+// SINGLE-TILE IMAGE STAMPS (20 COINS OR 0.49 GBP DEMO, PENDING HOST APPROVAL)
 // ============================================================================
 
 export async function submitStamp(opts: {
   deviceId: string;
   centerCellIndex: number;
-  quantisedCells: [number, number][];
+  quantisedCells?: [number, number][];
   previewDataUrl: string;
+  method?: "coins" | "demo_paid";
 }) {
   const db = await requireDb();
   const round = await ensureCurrentRound();
@@ -1891,54 +2076,116 @@ export async function submitStamp(opts: {
     return { ok: false, error: "Your session is not active." };
   }
 
-  const existingPending = await db
-    .select({ id: strataStamps.id })
-    .from(strataStamps)
-    .where(
-      and(
-        eq(strataStamps.roundId, round.id),
-        eq(strataStamps.deviceId, opts.deviceId),
-        eq(strataStamps.status, "pending")
-      )
-    )
-    .limit(1);
-
-  if (existingPending.length > 0) {
-    return { ok: false, error: "You already have a stamp waiting for host approval." };
-  }
-
   const layer = SHELL_LAYERS[round.currentLayer];
-  const validCells = (opts.quantisedCells || [])
-    .slice(0, STAMP_MAX_CELLS)
-    .filter(
-      ([cIdx, pIdx]) =>
-        Number.isInteger(cIdx) &&
-        cIdx >= layer.startIndex &&
-        cIdx < layer.startIndex + layer.cellCount &&
-        Number.isInteger(pIdx) &&
-        pIdx >= 1 &&
-        pIdx <= 16
-    );
-
-  if (validCells.length === 0) {
-    return { ok: false, error: "Could not place stamp on the current layer." };
+  const cellHp = base64ToUint8(round.cellHpB64);
+  const targetCell = opts.centerCellIndex;
+  if (
+    !Number.isInteger(targetCell) ||
+    targetCell < layer.startIndex ||
+    targetCell >= layer.startIndex + layer.cellCount ||
+    cellHp[targetCell] <= 0
+  ) {
+    return { ok: false, error: "Tap an intact tile on the current layer to place your stamp." };
   }
 
-  const [ins] = await db
-    .insert(strataStamps)
-    .values({
-      roundId: round.id,
-      deviceId: player.deviceId,
-      nickname: player.nickname,
-      centerCellIndex: opts.centerCellIndex,
-      layerIndex: round.currentLayer,
-      quantisedCellsJson: JSON.stringify(validCells),
-      previewDataUrl: opts.previewDataUrl,
-      status: "pending",
-    })
-    .$returningId();
+  const method: "coins" | "demo_paid" = opts.method === "demo_paid" ? "demo_paid" : "coins";
+  const now = Date.now();
+  return db.transaction(async (tx) => {
+    const [pRow] = await tx
+      .select()
+      .from(strataPlayers)
+      .where(and(eq(strataPlayers.roundId, round.id), eq(strataPlayers.deviceId, player.deviceId)))
+      .for("update");
 
-  return { ok: true, stampId: ins.id, status: "pending" as const };
+    if (!pRow) return { ok: false, error: "Player missing." };
+
+    const existingPending = await tx
+      .select({ id: strataStamps.id })
+      .from(strataStamps)
+      .where(
+        and(
+          eq(strataStamps.roundId, round.id),
+          eq(strataStamps.deviceId, player.deviceId),
+          eq(strataStamps.status, "pending")
+        )
+      )
+      .limit(1);
+
+    if (existingPending.length > 0) {
+      return { ok: false, error: "You already have a stamp waiting for host approval." };
+    }
+
+    let paymentRes = null as Awaited<ReturnType<typeof paymentAdapter.charge>> | null;
+    if (method === "demo_paid") {
+      paymentRes = await paymentAdapter.charge({
+        roundId: round.id,
+        deviceId: player.deviceId,
+        powerupId: "stamp",
+      });
+      if (!paymentRes.ok) {
+        return { ok: false, error: "Demo payment failed." };
+      }
+    }
+
+    let coins = pRow.coins;
+    if (method === "coins") {
+      if (coins < STAMP_COIN_COST) {
+        return { ok: false, error: `You need ${STAMP_COIN_COST} coins to place a stamp.` };
+      }
+      coins -= STAMP_COIN_COST;
+      await tx
+        .update(strataPlayers)
+        .set({ coins, lastSeenAt: now })
+        .where(eq(strataPlayers.id, pRow.id));
+    }
+
+    await tx.insert(strataPurchases).values({
+      roundId: round.id,
+      deviceId: pRow.deviceId,
+      nickname: pRow.nickname,
+      powerupId: "stamp",
+      paymentMethod: method,
+      coinsSpent: method === "coins" ? STAMP_COIN_COST : 0,
+      paidPence: paymentRes ? paymentRes.paidPence : 0,
+      charityPence:
+        method === "coins"
+          ? COIN_SPONSOR_MATCH_PENCE
+          : paymentRes
+          ? paymentRes.charityPence
+          : 0,
+      charitySource: method === "coins" ? SPONSOR_MATCH_LABEL : "Demo payment",
+      providerRef: paymentRes ? paymentRes.providerRef : null,
+    });
+
+    const [ins] = await tx
+      .insert(strataStamps)
+      .values({
+        roundId: round.id,
+        deviceId: pRow.deviceId,
+        nickname: pRow.nickname,
+        centerCellIndex: targetCell,
+        layerIndex: round.currentLayer,
+        quantisedCellsJson: "[]",
+        previewDataUrl: opts.previewDataUrl,
+        paymentMethod: method,
+        coinsSpent: method === "coins" ? STAMP_COIN_COST : 0,
+        paidPence: paymentRes ? paymentRes.paidPence : 0,
+        status: "pending",
+      })
+      .$returningId();
+
+    const totalCharityRows = await tx
+      .select({ total: sql<number>`COALESCE(SUM(${strataPurchases.charityPence}), 0)` })
+      .from(strataPurchases);
+
+    return {
+      ok: true,
+      stampId: ins.id,
+      status: "pending" as const,
+      coins,
+      charityTotalPence: Number(totalCharityRows[0]?.total ?? 0),
+    };
+  });
 }
 
 export async function reviewStamp(stampId: number, approve: boolean) {
@@ -1962,7 +2209,7 @@ export async function reviewStamp(stampId: number, approve: boolean) {
       .for("update");
 
     if (!approve) {
-      // Reject and delete original image immediately
+      // Reject, delete original image, and refund coins if paid with coins
       await tx
         .update(strataStamps)
         .set({
@@ -1972,32 +2219,48 @@ export async function reviewStamp(stampId: number, approve: boolean) {
         })
         .where(eq(strataStamps.id, stamp.id));
 
-      await queuePlayerToastTx(tx, stamp.roundId, stamp.deviceId, "The host passed on that one.");
-      return { ok: true, status: "rejected" as const };
-    }
-
-    // Approve: quantised indices applied to alive cells, original upload deleted
-    const cellHp = base64ToUint8(round.cellHpB64);
-    const graffiti = base64ToUint8(round.graffitiB64);
-    const owners = parseJsonSafe<Record<string, string>>(round.graffitiOwnersJson, {});
-    const quantised = parseJsonSafe<[number, number][]>(stamp.quantisedCellsJson, []);
-    const paintChanges: [number, number][] = [];
-
-    for (const [cIdx, pIdx] of quantised) {
-      if (cIdx >= 0 && cIdx < TOTAL_SHELL_CELLS && cellHp[cIdx] > 0) {
-        graffiti[cIdx] = pIdx;
-        owners[String(cIdx)] = stamp.deviceId;
-        paintChanges.push([cIdx, pIdx]);
+      if (stamp.paymentMethod === "coins" && stamp.coinsSpent > 0) {
+        const pRows = await tx
+          .select()
+          .from(strataPlayers)
+          .where(
+            and(
+              eq(strataPlayers.roundId, stamp.roundId),
+              eq(strataPlayers.deviceId, stamp.deviceId)
+            )
+          )
+          .for("update");
+        if (pRows.length > 0) {
+          await tx
+            .update(strataPlayers)
+            .set({ coins: pRows[0].coins + stamp.coinsSpent })
+            .where(eq(strataPlayers.id, pRows[0].id));
+        }
+        await queuePlayerToastTx(
+          tx,
+          stamp.roundId,
+          stamp.deviceId,
+          `Not approved. ${stamp.coinsSpent} coins refunded.`
+        );
+        return { ok: true, status: "rejected" as const, refundedCoins: stamp.coinsSpent };
       }
+
+      await queuePlayerToastTx(tx, stamp.roundId, stamp.deviceId, "Not approved");
+      return { ok: true, status: "rejected" as const, refundedCoins: 0 };
     }
+
+    // Approve: keep crisp single-tile image on centerCellIndex until that tile breaks
+    const cellHp = base64ToUint8(round.cellHpB64);
+    const tileAlive =
+      stamp.centerCellIndex >= 0 &&
+      stamp.centerCellIndex < TOTAL_SHELL_CELLS &&
+      cellHp[stamp.centerCellIndex] > 0;
 
     const nextVersion = round.version + 1;
     await tx
       .update(strataRounds)
       .set({
         version: nextVersion,
-        graffitiB64: uint8ToBase64(graffiti),
-        graffitiOwnersJson: JSON.stringify(owners),
       })
       .where(eq(strataRounds.id, round.id));
 
@@ -2005,14 +2268,14 @@ export async function reviewStamp(stampId: number, approve: boolean) {
       roundId: round.id,
       version: nextVersion,
       hpChangesJson: "[]",
-      paintChangesJson: JSON.stringify(paintChanges),
+      paintChangesJson: "[]",
     });
 
     const layerName = SHELL_LAYERS[stamp.layerIndex]?.name ?? "sphere";
     await tx.insert(strataEvents).values({
       roundId: round.id,
       kind: "paint",
-      message: `${stamp.nickname} stamped the ${layerName}`,
+      message: `${stamp.nickname} stamped a tile on ${layerName}`,
       actorNickname: stamp.nickname,
     });
 
@@ -2020,14 +2283,20 @@ export async function reviewStamp(stampId: number, approve: boolean) {
       .update(strataStamps)
       .set({
         status: "approved",
-        previewDataUrl: null,
         resolvedAt: new Date(),
       })
       .where(eq(strataStamps.id, stamp.id));
 
-    await queuePlayerToastTx(tx, stamp.roundId, stamp.deviceId, "Your stamp is now live on the sphere!");
+    await queuePlayerToastTx(
+      tx,
+      stamp.roundId,
+      stamp.deviceId,
+      tileAlive
+        ? "Your stamp is now live on the sphere!"
+        : "Approved, though that tile has already broken."
+    );
 
-    return { ok: true, status: "approved" as const, appliedCells: paintChanges.length };
+    return { ok: true, status: "approved" as const, appliedCells: tileAlive ? 1 : 0 };
   });
 }
 
@@ -2285,6 +2554,24 @@ export async function hostWipeGraffiti(targetDeviceId?: string) {
       paintChangesJson: JSON.stringify(paintChanges),
     });
 
+    if (targetDeviceId) {
+      await tx
+        .update(strataStamps)
+        .set({ status: "rejected", previewDataUrl: null, resolvedAt: new Date() })
+        .where(
+          and(
+            eq(strataStamps.roundId, round.id),
+            eq(strataStamps.deviceId, targetDeviceId),
+            eq(strataStamps.status, "approved")
+          )
+        );
+    } else {
+      await tx
+        .update(strataStamps)
+        .set({ status: "rejected", previewDataUrl: null, resolvedAt: new Date() })
+        .where(and(eq(strataStamps.roundId, round.id), eq(strataStamps.status, "approved")));
+    }
+
     return { ok: true, wipedCells: paintChanges.length };
   });
 }
@@ -2418,9 +2705,13 @@ export async function getHostDashboard() {
       id: s.id,
       deviceId: s.deviceId,
       nickname: s.nickname,
+      centerCellIndex: s.centerCellIndex,
       layerIndex: s.layerIndex,
       previewDataUrl: s.previewDataUrl,
-      cellCount: parseJsonSafe<[number, number][]>(s.quantisedCellsJson, []).length,
+      paymentMethod: s.paymentMethod,
+      coinsSpent: s.coinsSpent,
+      paidPence: s.paidPence,
+      cellCount: 1,
       createdAt: s.createdAt,
     })),
     reports: openReports,
@@ -2513,14 +2804,17 @@ export async function getAboutLedger() {
       id: strataPurchases.id,
       nickname: strataPurchases.nickname,
       powerupId: strataPurchases.powerupId,
+      paymentMethod: strataPurchases.paymentMethod,
+      coinsSpent: strataPurchases.coinsSpent,
       paidPence: strataPurchases.paidPence,
       charityPence: strataPurchases.charityPence,
+      charitySource: strataPurchases.charitySource,
       createdAt: strataPurchases.createdAt,
     })
     .from(strataPurchases)
-    .where(eq(strataPurchases.paymentMethod, "demo_paid"))
+    .where(gt(strataPurchases.charityPence, 0))
     .orderBy(desc(strataPurchases.id))
-    .limit(20);
+    .limit(30);
 
   return {
     prizeText: round.prizeText,

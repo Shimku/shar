@@ -2,7 +2,6 @@ import React, { useEffect, useState } from "react";
 import {
   Check,
   Coins,
-  Copy,
   Heart,
   RefreshCw,
   Share2,
@@ -12,9 +11,11 @@ import {
   Zap,
 } from "lucide-react";
 import {
+  COIN_SPONSOR_MATCH_PENCE,
   KIND_HONOUR_WAIT_SECONDS,
   KIND_PROMPTS,
   POWERUPS,
+  SPONSOR_MATCH_LABEL,
   formatGbp,
   formatGbpSymbol,
   type PowerUpDef,
@@ -220,7 +221,7 @@ export function WorkshopSheet({
       if (typeof navigator !== "undefined" && typeof navigator.share === "function") {
         try {
           await navigator.share({
-            title: "Strata",
+            title: "Shar",
             text: data.shareMessage,
             url: shareUrl,
           });
@@ -297,11 +298,13 @@ export function WorkshopSheet({
         surgeRemainingMs: data.surgeRemainingMs,
       });
       setCheckoutPowerup(null);
-      onToast(
-        powerup.id === "surge"
-          ? "Crowd Surge live for 20 seconds!"
-          : `${powerup.name} ready to use.`
-      );
+      if (powerup.id === "surge") {
+        onToast("Crowd Surge live for 20 seconds!");
+      } else if (method === "coins") {
+        onToast(`${powerup.name} ready. +1p added (${SPONSOR_MATCH_LABEL}).`);
+      } else {
+        onToast(`${powerup.name} ready to use.`);
+      }
     } catch {
       onToast("Connection needed to complete purchase.");
     } finally {
@@ -334,7 +337,7 @@ export function WorkshopSheet({
         {/* Header */}
         <div className="flex items-center justify-between gap-3 mb-4">
           <div>
-            <h2 className="text-lg font-medium tracking-tight text-white">The Workshop</h2>
+            <h2 className="text-lg font-medium tracking-tight text-white">Tools</h2>
             <p className="text-xs text-slate-400">
               Taps are always free. Power-ups simply speed things up.
             </p>
@@ -347,7 +350,7 @@ export function WorkshopSheet({
             <button
               type="button"
               onClick={onClose}
-              aria-label="Close Workshop"
+              aria-label="Close Tools"
               className="tap-target flex items-center justify-center rounded-full bg-white/5 hover:bg-white/10 text-slate-300"
             >
               <X className="w-5 h-5" />
@@ -577,7 +580,7 @@ export function WorkshopSheet({
                       </div>
                       <p className="text-xs text-slate-400 mt-0.5">{p.shortDesc}</p>
                       <p className="text-[11px] text-emerald-300/80 mt-1">
-                        Paid demo option gives {p.charityPercent}% ({formatGbp(p.charityPence)}) to charity.
+                        Coins add {formatGbp(COIN_SPONSOR_MATCH_PENCE)} ({SPONSOR_MATCH_LABEL}). Paid demo gives {p.charityPercent}% ({formatGbp(p.charityPence)}) to charity.
                       </p>
                     </div>
                   </div>
@@ -607,7 +610,7 @@ export function WorkshopSheet({
             })}
 
             <p className="text-[11px] text-slate-500 text-center pt-1">
-              Coin purchases never add to the charity total. Paid buttons use demo mode only.
+              Every coin purchase adds 1p from the sponsor pool ({SPONSOR_MATCH_LABEL}). Paid buttons use demo mode only.
             </p>
           </div>
         )}

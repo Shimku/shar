@@ -38,6 +38,10 @@ class StrataSoundEngine {
     return this.muted;
   }
 
+  public isRunning(): boolean {
+    return Boolean(this.ctx && this.ctx.state === "running");
+  }
+
   public setMasterVolume(vol: number) {
     this.masterVolume = Math.max(0, Math.min(1, vol));
     if (this.masterGain && this.ctx && !this.muted) {
@@ -233,18 +237,33 @@ class StrataSoundEngine {
   }
 
   public playUiEvent(
-    slot: "powerup_buy" | "surge_start" | "ui_tick" | "workshop_success" | "graffiti_stroke"
+    slot:
+      | "powerup_buy"
+      | "surge_start"
+      | "ui_tick"
+      | "workshop_success"
+      | "graffiti_stroke"
+      | "chisel_activate"
+      | "shockwave_hit"
+      | "paint_dab"
+      | "stamp_placed"
+      | "kind_link_opened"
+      | "layer_revealed"
   ) {
     const ctx = this.unlock();
     if (!ctx || this.muted) return;
     const cached = this.decodedCache.get(slot);
     if (cached) {
-      const vol = slot === "graffiti_stroke" || slot === "ui_tick" ? 0.45 : 0.72;
+      const vol =
+        slot === "graffiti_stroke" || slot === "ui_tick" || slot === "paint_dab" ? 0.48 : 0.78;
       this.playBuffer(cached, vol, this.randomPitch());
       return;
     }
     void this.getDecodedSlot(slot);
-    this.playSynthForSlot(slot, slot === "graffiti_stroke" ? 0.42 : 0.65);
+    this.playSynthForSlot(
+      slot,
+      slot === "graffiti_stroke" || slot === "paint_dab" ? 0.45 : 0.72
+    );
   }
 
   /**
@@ -618,6 +637,118 @@ class StrataSoundEngine {
     const now = ctx.currentTime;
     if (slotKey === "graffiti_stroke") {
       this.playNoiseBurst(0.14, "bandpass", 1500, 1.1, 0.16 * vol);
+      return;
+    }
+    if (slotKey === "paint_dab") {
+      this.trackVoice(0.12);
+      const p = this.randomPitch();
+      const o = ctx.createOscillator();
+      const g = ctx.createGain();
+      o.type = "sine";
+      o.frequency.setValueAtTime(520 * p, now);
+      o.frequency.exponentialRampToValueAtTime(780 * p, now + 0.065);
+      g.gain.setValueAtTime(0.18 * vol, now);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + 0.085);
+      o.connect(g);
+      g.connect(this.masterGain);
+      o.start(now);
+      o.stop(now + 0.09);
+      this.playNoiseBurst(0.055, "bandpass", 2200 * p, 1.4, 0.1 * vol);
+      return;
+    }
+    if (slotKey === "chisel_activate") {
+      this.trackVoice(0.26);
+      this.playNoiseBurst(0.09, "highpass", 3400, 2.2, 0.18 * vol);
+      [980, 1480].forEach((f, idx) => {
+        const o = ctx.createOscillator();
+        const g = ctx.createGain();
+        o.type = "triangle";
+        o.frequency.setValueAtTime(f, now + idx * 0.04);
+        o.frequency.exponentialRampToValueAtTime(f * 1.18, now + idx * 0.04 + 0.16);
+        g.gain.setValueAtTime(0.2 * vol, now + idx * 0.04);
+        g.gain.exponentialRampToValueAtTime(0.0001, now + idx * 0.04 + 0.2);
+        o.connect(g);
+        g.connect(this.masterGain!);
+        o.start(now + idx * 0.04);
+        o.stop(now + idx * 0.04 + 0.22);
+      });
+      return;
+    }
+    if (slotKey === "shockwave_hit") {
+      this.trackVoice(0.45);
+      const sub = ctx.createOscillator();
+      const sg = ctx.createGain();
+      sub.type = "sine";
+      sub.frequency.setValueAtTime(165, now);
+      sub.frequency.exponentialRampToValueAtTime(38, now + 0.38);
+      sg.gain.setValueAtTime(0.45 * vol, now);
+      sg.gain.exponentialRampToValueAtTime(0.0001, now + 0.4);
+      sub.connect(sg);
+      sg.connect(this.masterGain);
+      sub.start(now);
+      sub.stop(now + 0.42);
+      this.playNoiseBurst(0.22, "bandpass", 1200, 1.3, 0.28 * vol);
+      return;
+    }
+    if (slotKey === "stamp_placed") {
+      this.trackVoice(0.32);
+      const thud = ctx.createOscillator();
+      const tg = ctx.createGain();
+      thud.type = "sine";
+      thud.frequency.setValueAtTime(210, now);
+      thud.frequency.exponentialRampToValueAtTime(84, now + 0.1);
+      tg.gain.setValueAtTime(0.3 * vol, now);
+      tg.gain.exponentialRampToValueAtTime(0.0001, now + 0.12);
+      thud.connect(tg);
+      tg.connect(this.masterGain);
+      thud.start(now);
+      thud.stop(now + 0.13);
+      [587.33, 880].forEach((f, idx) => {
+        const o = ctx.createOscillator();
+        const g = ctx.createGain();
+        o.type = "sine";
+        o.frequency.setValueAtTime(f, now + 0.06 + idx * 0.06);
+        g.gain.setValueAtTime(0.16 * vol, now + 0.06 + idx * 0.06);
+        g.gain.exponentialRampToValueAtTime(0.0001, now + 0.24 + idx * 0.06);
+        o.connect(g);
+        g.connect(this.masterGain!);
+        o.start(now + 0.06 + idx * 0.06);
+        o.stop(now + 0.26 + idx * 0.06);
+      });
+      return;
+    }
+    if (slotKey === "kind_link_opened") {
+      this.trackVoice(0.55);
+      [523.25, 659.25, 783.99, 1046.5].forEach((f, idx) => {
+        const o = ctx.createOscillator();
+        const g = ctx.createGain();
+        o.type = "triangle";
+        o.frequency.setValueAtTime(f, now + idx * 0.075);
+        g.gain.setValueAtTime(0.17 * vol, now + idx * 0.075);
+        g.gain.exponentialRampToValueAtTime(0.0001, now + idx * 0.075 + 0.34);
+        o.connect(g);
+        g.connect(this.masterGain!);
+        o.start(now + idx * 0.075);
+        o.stop(now + idx * 0.075 + 0.36);
+      });
+      return;
+    }
+    if (slotKey === "layer_revealed") {
+      this.trackVoice(0.75);
+      [293.66, 440, 587.33, 880].forEach((f, idx) => {
+        const o = ctx.createOscillator();
+        const g = ctx.createGain();
+        o.type = "sine";
+        o.frequency.setValueAtTime(f * 0.96, now + idx * 0.06);
+        o.frequency.exponentialRampToValueAtTime(f, now + idx * 0.06 + 0.45);
+        g.gain.setValueAtTime(0.0001, now + idx * 0.06);
+        g.gain.exponentialRampToValueAtTime(0.15 * vol, now + idx * 0.06 + 0.14);
+        g.gain.exponentialRampToValueAtTime(0.0001, now + idx * 0.06 + 0.65);
+        o.connect(g);
+        g.connect(this.masterGain!);
+        o.start(now + idx * 0.06);
+        o.stop(now + idx * 0.06 + 0.7);
+      });
       return;
     }
     const notes =

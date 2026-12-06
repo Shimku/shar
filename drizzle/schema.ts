@@ -102,6 +102,8 @@ export const strataPlayers = mysqlTable(
     rateWindowTaps: int("rateWindowTaps").default(0).notNull(),
     chiselCharges: int("chiselCharges").default(0).notNull(),
     shockwaveCharges: int("shockwaveCharges").default(0).notNull(),
+    paintTank: int("paintTank").default(20).notNull(),
+    paintTankUpdatedAt: bigint("paintTankUpdatedAt", { mode: "number" }).default(0).notNull(),
     oddOneOutStreak: int("oddOneOutStreak").default(0).notNull(),
     lastOddOneOutAt: bigint("lastOddOneOutAt", { mode: "number" }).default(0).notNull(),
     lastBrushAt: bigint("lastBrushAt", { mode: "number" }).default(0).notNull(),
@@ -192,11 +194,12 @@ export const strataPurchases = mysqlTable(
     roundId: int("roundId").notNull(),
     deviceId: varchar("deviceId", { length: 64 }).notNull(),
     nickname: varchar("nickname", { length: 32 }).notNull(),
-    powerupId: mysqlEnum("powerupId", ["chisel", "shockwave", "surge"]).notNull(),
+    powerupId: varchar("powerupId", { length: 32 }).notNull(),
     paymentMethod: mysqlEnum("paymentMethod", ["coins", "demo_paid"]).notNull(),
     coinsSpent: int("coinsSpent").default(0).notNull(),
     paidPence: int("paidPence").default(0).notNull(),
     charityPence: int("charityPence").default(0).notNull(),
+    charitySource: varchar("charitySource", { length: 64 }).default("Demo payment").notNull(),
     providerRef: varchar("providerRef", { length: 80 }),
     createdAt: timestamp("createdAt").defaultNow().notNull(),
   },
@@ -292,10 +295,13 @@ export const strataStamps = mysqlTable(
     nickname: varchar("nickname", { length: 32 }).notNull(),
     centerCellIndex: int("centerCellIndex").notNull(),
     layerIndex: int("layerIndex").notNull(),
-    /** Pre-quantised 24-cell patch as JSON array of [cellIndex, paletteIndex] */
+    /** Legacy field retained for compatibility; single-tile stamps use centerCellIndex + image */
     quantisedCellsJson: text("quantisedCellsJson").notNull(),
-    /** Original uploaded PNG/JPEG data URL kept only while pending; cleared on approve/reject */
+    /** Uploaded PNG/JPEG data URL shown on the single hexagon tile when approved; cleared if rejected */
     previewDataUrl: mediumtext("previewDataUrl"),
+    paymentMethod: mysqlEnum("paymentMethod", ["coins", "demo_paid"]).default("coins").notNull(),
+    coinsSpent: int("coinsSpent").default(0).notNull(),
+    paidPence: int("paidPence").default(0).notNull(),
     status: mysqlEnum("status", ["pending", "approved", "rejected"])
       .default("pending")
       .notNull(),

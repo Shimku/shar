@@ -27,6 +27,17 @@ const GROUPS = [
     ],
   })),
   {
+    title: "Actions & Events",
+    slots: [
+      "chisel_activate",
+      "shockwave_hit",
+      "paint_dab",
+      "stamp_placed",
+      "kind_link_opened",
+      "layer_revealed",
+    ],
+  },
+  {
     title: "Global & UI",
     slots: [
       "core_reveal",
@@ -163,7 +174,7 @@ export default function HostSounds() {
         >
           <div className="flex items-center gap-2.5 text-white">
             <Lock className="w-5 h-5 text-amber-300" />
-            <h1 className="text-lg font-medium">Sound Slots</h1>
+            <h1 className="text-lg font-medium">Shar Sound Slots</h1>
           </div>
           <p className="text-xs text-slate-400">Enter the host PIN to manage sound files.</p>
           <input
@@ -191,27 +202,27 @@ export default function HostSounds() {
     <div className="min-h-screen bg-[#06070b] text-slate-100 pb-16">
       <header className="border-b border-white/10 bg-[#0a0c12]/90 backdrop-blur sticky top-0 z-20">
         <div className="max-w-5xl mx-auto px-4 py-3.5 flex items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-3 min-w-0">
             <Link
               href="/host"
-              className="tap-target rounded-xl bg-white/5 hover:bg-white/10 flex items-center justify-center text-slate-300"
+              className="tap-target rounded-xl bg-white/5 hover:bg-white/10 flex items-center justify-center text-slate-300 shrink-0"
               aria-label="Back to Host Console"
             >
               <ArrowLeft className="w-4 h-4" />
             </Link>
-            <div>
+            <div className="min-w-0">
               <h1 className="text-base font-medium text-white flex items-center gap-2">
-                <Music className="w-4 h-4 text-sky-300" />
-                Sound Slots
+                <Music className="w-4 h-4 text-sky-300 shrink-0" />
+                Shar Sound Slots
               </h1>
-              <p className="text-xs text-slate-400">
+              <p className="text-xs text-slate-400 truncate">
                 Upload MP3 or WAV files (for example from Mirelo). Empty slots play WebAudio placeholders.
               </p>
             </div>
           </div>
           <Link
             href="/clips"
-            className="min-h-[44px] px-3.5 rounded-xl bg-white/10 hover:bg-white/15 text-xs text-white flex items-center"
+            className="min-h-[44px] px-3.5 rounded-xl bg-white/10 hover:bg-white/15 text-xs text-white flex items-center shrink-0"
           >
             Clip Studio
           </Link>
@@ -250,6 +261,7 @@ export default function HostSounds() {
                       <button
                         type="button"
                         onClick={() => {
+                          soundEngine.unlock();
                           soundEngine.setMuted(false);
                           void soundEngine.playSlotDirect(slotKey, 0.85);
                         }}

@@ -1,7 +1,22 @@
 import { describe, expect, it } from "vitest";
+import {
+  COIN_SPONSOR_MATCH_PENCE,
+  CORE_CELL_INDEX,
+  PAINT_REFILL_COIN_COST,
+  PAINT_TANK_MAX,
+  SHELL_LAYERS,
+  SOUND_SLOT_KEYS,
+  SPONSOR_MATCH_LABEL,
+  STAMP_CHARITY_PENCE,
+  STAMP_COIN_COST,
+  TOTAL_SHELL_CELLS,
+  getGoldbergLayerCells,
+} from "../shared/strata";
 
 const BASE = "http://127.0.0.1:3000";
 const HOST_PIN = process.env.HOST_PIN || "2026";
+const TINY_PNG =
+  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
 
 async function api(path: string, opts: RequestInit = {}) {
   const res = await fetch(`${BASE}${path}`, {
@@ -18,20 +33,59 @@ async function api(path: string, opts: RequestInit = {}) {
   } catch {
     json = text;
   }
-  return { status: res.status, ok: res.ok, json, bytes: Buffer.byteLength(text, "utf8") };
+  return {
+    status: res.status,
+    ok: res.ok,
+    json,
+    headers: res.headers,
+    bytes: Buffer.byteLength(text, "utf8"),
+  };
 }
 
-describe("Strata end-to-end multiplayer & resilience verification", () => {
+describe("Shar end-to-end multiplayer, Goldberg shell & polish verification", () => {
   let hostToken = "";
   let roundId = 0;
 
-  it("1. Health check, route manifest, and Host PIN auth", async () => {
+  it("1. Health check, Shar route manifest, Goldberg 1,250-tile geometry, 52 sound slots, and Host PIN auth", async () => {
     const health = await api("/api/health");
     expect(health.ok).toBe(true);
 
     const routes = await api("/manus-routes.json");
     expect(routes.ok).toBe(true);
     expect(routes.json.routes.length).toBeGreaterThanOrEqual(7);
+    for (const r of routes.json.routes) {
+      expect(String(r.title)).toContain("Shar");
+      expect(String(r.title)).not.toContain("Strata");
+      expect(String(r.title)).not.toContain("—");
+    }
+
+    // Verify seamless Goldberg polyhedron topology across all 5 shell layers
+    expect(TOTAL_SHELL_CELLS).toBe(1250);
+    expect(CORE_CELL_INDEX).toBe(1250);
+    let totalCells = 0;
+    for (const layer of SHELL_LAYERS) {
+      const layerCells = getGoldbergLayerCells(layer.index);
+      expect(layerCells.length).toBe(layer.cellCount);
+      totalCells += layerCells.length;
+      const pentagons = layerCells.filter((c) => c.vertices.length === 5).length;
+      const hexagons = layerCells.filter((c) => c.vertices.length === 6).length;
+      expect(pentagons).toBe(12);
+      expect(hexagons).toBe(layer.cellCount - 12);
+    }
+    expect(totalCells).toBe(TOTAL_SHELL_CELLS);
+
+    // Verify all 6 new sound slots are registered
+    expect(SOUND_SLOT_KEYS.length).toBe(52);
+    for (const key of [
+      "chisel_activate",
+      "shockwave_hit",
+      "paint_dab",
+      "stamp_placed",
+      "kind_link_opened",
+      "layer_revealed",
+    ]) {
+      expect(SOUND_SLOT_KEYS).toContain(key);
+    }
 
     const badAuth = await api("/api/strata/host/auth", {
       method: "POST",
@@ -57,7 +111,7 @@ describe("Strata end-to-end multiplayer & resilience verification", () => {
     roundId = newRound.json.roundId;
   });
 
-  it("2. Two clients tapping concurrently converge to identical state; idempotent retry never double-counts; compact delta < 3 KB", async () => {
+  it("2. Two clients tapping concurrently converge; idempotent retry never double-counts; explicit power-up arming works; compact delta < 3 KB", async () => {
     const devA = `test_a_${Date.now()}`;
     const devB = `test_b_${Date.now()}`;
 
@@ -65,6 +119,8 @@ describe("Strata end-to-end multiplayer & resilience verification", () => {
     const initB = await api(`/api/strata/state?deviceId=${devB}&nickname=Silver%20Finch`);
     expect(initA.json.round.id).toBe(roundId);
     expect(initB.json.round.version).toBe(initA.json.round.version);
+    expect(initA.json.player.paintTank).toBe(PAINT_TANK_MAX);
+    expect(Array.isArray(initA.json.activeStamps)).toBe(true);
 
     const v0 = initA.json.round.version;
     const now = Date.now();
@@ -107,7 +163,6 @@ describe("Strata end-to-end multiplayer & resilience verification", () => {
 
     expect(resA.ok).toBe(true);
     expect(resB.ok).toBe(true);
-    // 5 taps earned 1 coin for A
     expect(resA.json.player.taps).toBe(5);
     expect(resA.json.player.coins).toBe(1);
     expect(resB.json.player.taps).toBe(3);
@@ -143,12 +198,43 @@ describe("Strata end-to-end multiplayer & resilience verification", () => {
     for (let i = 0; i <= 7; i++) {
       expect(changedA.get(i)).toBe(0);
     }
+
+    // Explicit power-up arming: useChisel: false preserves charges; useChisel: true spends 1 charge
+    const buyChisel = await api("/api/strata/workshop/buy", {
+      method: "POST",
+      body: JSON.stringify({ deviceId: devA, powerupId: "chisel", method: "demo_paid" }),
+    });
+    expect(buyChisel.ok).toBe(true);
+    expect(buyChisel.json.chiselCharges).toBe(5);
+
+    const normalTap = await api("/api/strata/batch", {
+      method: "POST",
+      body: JSON.stringify({
+        roundId,
+        deviceId: devA,
+        batchId: `nochisel_${now}`,
+        taps: [{ cellIndex: 8, ts: now + 50, useChisel: false, useShockwave: false }],
+      }),
+    });
+    expect(normalTap.ok).toBe(true);
+    expect(normalTap.json.player.chiselCharges).toBe(5);
+
+    const armedTap = await api("/api/strata/batch", {
+      method: "POST",
+      body: JSON.stringify({
+        roundId,
+        deviceId: devA,
+        batchId: `usechisel_${now}`,
+        taps: [{ cellIndex: 9, ts: now + 100, useChisel: true, useShockwave: false }],
+      }),
+    });
+    expect(armedTap.ok).toBe(true);
+    expect(armedTap.json.player.chiselCharges).toBe(4);
   });
 
   it("3. Anti-bot rate limit caps at 8 taps per second", async () => {
     const dev = `test_rate_${Date.now()}`;
     const now = Date.now();
-    // Send 14 taps inside the same 100ms
     const taps = Array.from({ length: 14 }, (_, i) => ({
       cellIndex: 20 + i,
       ts: now,
@@ -166,7 +252,7 @@ describe("Strata end-to-end multiplayer & resilience verification", () => {
     expect(res.json.player.taps).toBe(8);
   });
 
-  it("4. Kind Link credits +50 sender & +25 friend, blocks self-open, and coins buy Chisel while demo paid Crowd Surge updates charity", async () => {
+  it("4. Kind Link uses Shar copy, credits +50/+25, blocks self-open; coin purchases add 1p Sponsor match, demo; demo paid Surge adds 150p", async () => {
     const sender = `test_sender_${Date.now()}`;
     const friend = `test_friend_${Date.now()}`;
 
@@ -177,6 +263,8 @@ describe("Strata end-to-end multiplayer & resilience verification", () => {
       body: JSON.stringify({ deviceId: sender, promptIndex: 0 }),
     });
     expect(created.ok).toBe(true);
+    expect(created.json.shareMessage).toContain("Shar");
+    expect(created.json.shareMessage).not.toContain("Strata");
     const token = created.json.token;
 
     // Self-open rejected
@@ -202,7 +290,7 @@ describe("Strata end-to-end multiplayer & resilience verification", () => {
 
     const charityBefore = senderState.json.charityTotalPence;
 
-    // Buy Chisel with 40 coins (does NOT add to charity total)
+    // Buy Chisel with 40 coins -> adds 1p ("Sponsor match, demo")
     const buyChisel = await api("/api/strata/workshop/buy", {
       method: "POST",
       body: JSON.stringify({ deviceId: sender, powerupId: "chisel", method: "coins" }),
@@ -210,7 +298,15 @@ describe("Strata end-to-end multiplayer & resilience verification", () => {
     expect(buyChisel.ok).toBe(true);
     expect(buyChisel.json.coins).toBe(10);
     expect(buyChisel.json.chiselCharges).toBe(5);
-    expect(buyChisel.json.charityTotalPence).toBe(charityBefore);
+    expect(buyChisel.json.charityTotalPence).toBe(charityBefore + COIN_SPONSOR_MATCH_PENCE);
+
+    const ledger = await api("/api/strata/about-ledger");
+    expect(ledger.ok).toBe(true);
+    expect(
+      ledger.json.recentContributions.some(
+        (c: any) => c.charitySource === SPONSOR_MATCH_LABEL && c.charityPence === 1
+      )
+    ).toBe(true);
 
     // Buy Crowd Surge with demo payment (+150 pence to charity total)
     const buySurge = await api("/api/strata/workshop/buy", {
@@ -218,88 +314,212 @@ describe("Strata end-to-end multiplayer & resilience verification", () => {
       body: JSON.stringify({ deviceId: sender, powerupId: "surge", method: "demo_paid" }),
     });
     expect(buySurge.ok).toBe(true);
-    expect(buySurge.json.charityTotalPence).toBe(charityBefore + 150);
+    expect(buySurge.json.charityTotalPence).toBe(charityBefore + COIN_SPONSOR_MATCH_PENCE + 150);
     expect(buySurge.json.surgeRemainingMs).toBeGreaterThan(15000);
   });
 
-  it("5. Graffiti brush syncs to other clients & /screen; stamp stays hidden until host approval then appears; host wipe clears all", async () => {
+  it("5. Paint tank (20 tiles, free eraser, 15-coin refill + 1p match) and single-tile stamps (20 coins or 0.49 GBP, hidden until approved, coin refund on reject, disappears when broken)", async () => {
     const painter = `test_painter_${Date.now()}`;
     const viewer = `test_viewer_${Date.now()}`;
 
     const before = await api(`/api/strata/state?deviceId=${viewer}`);
     const vBefore = before.json.round.version;
 
-    // Draw brush stroke
-    const brush = await api("/api/strata/batch", {
+    // Paint 20 single tiles (empties the 20-tile paint tank) + 1 extra that should be blocked
+    const strokes = Array.from({ length: 21 }, (_, idx) => ({
+      cellIndex: 50 + idx,
+      paletteIndex: 6,
+    }));
+    const paintRes = await api("/api/strata/batch", {
       method: "POST",
       body: JSON.stringify({
         roundId,
         deviceId: painter,
-        batchId: `paint_${Date.now()}`,
+        batchId: `paint_full_${Date.now()}`,
         sinceVersion: vBefore,
-        paintStrokes: [{ cellIndex: 80, paletteIndex: 6, cells: [80, 81, 82, 83] }],
+        paintStrokes: strokes,
       }),
     });
-    expect(brush.ok).toBe(true);
+    expect(paintRes.ok).toBe(true);
+    expect(paintRes.json.player.paintTank).toBe(0);
+    expect(paintRes.json.player.toasts.some((t: string) => t.includes("15 coins"))).toBe(true);
 
-    // Viewer & /screen see painted cells in compact delta
+    // Painting must NEVER break tiles, and /screen sees exactly 20 painted cells
     const screenDelta = await api(`/api/strata/state?screen=1&roundId=${roundId}&sinceVersion=${vBefore}`);
-    expect(screenDelta.json.sync.paintChanges.length).toBeGreaterThanOrEqual(4);
+    expect(screenDelta.json.sync.hpChanges.length).toBe(0);
+    expect(screenDelta.json.sync.paintChanges.length).toBe(20);
 
-    // Upload image stamp (1x1 valid PNG data URL)
-    const tinyPng =
-      "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
-    const vPreStamp = screenDelta.json.round.version;
-    const stampRes = await api("/api/strata/stamp", {
+    // Eraser is always free even with empty paint tank
+    const vPreErase = screenDelta.json.round.version;
+    const eraseRes = await api("/api/strata/batch", {
+      method: "POST",
+      body: JSON.stringify({
+        roundId,
+        deviceId: painter,
+        batchId: `erase_${Date.now()}`,
+        sinceVersion: vPreErase,
+        paintStrokes: [{ cellIndex: 50, paletteIndex: 0 }],
+      }),
+    });
+    expect(eraseRes.ok).toBe(true);
+    expect(new Map(eraseRes.json.sync.paintChanges).get(50)).toBe(0);
+
+    // Earn coins via Kind Honour (+20 x2 = 40 coins) and refill paint tank for 15 coins (+1p sponsor match)
+    const h1 = await api("/api/strata/workshop/kind/honour", {
+      method: "POST",
+      body: JSON.stringify({ deviceId: painter }),
+    });
+    expect(h1.ok).toBe(true);
+    const h2 = await api("/api/strata/workshop/kind/honour", {
+      method: "POST",
+      body: JSON.stringify({ deviceId: painter }),
+    });
+    expect(h2.ok).toBe(true);
+    expect(h2.json.newCoins).toBe(40);
+
+    const charityPreRefill = eraseRes.json.charityTotalPence;
+    const refillRes = await api("/api/strata/paint/refill", {
+      method: "POST",
+      body: JSON.stringify({ deviceId: painter }),
+    });
+    expect(refillRes.ok).toBe(true);
+    expect(refillRes.json.paintTank).toBe(PAINT_TANK_MAX);
+    expect(refillRes.json.coins).toBe(40 - PAINT_REFILL_COIN_COST); // 25 coins left
+    expect(refillRes.json.charityTotalPence).toBe(charityPreRefill + COIN_SPONSOR_MATCH_PENCE);
+
+    // Place a single-tile stamp with 20 coins (+1p sponsor match)
+    // Also race a duplicate concurrent request to verify transactional lock prevents double-charge
+    const [stampTry1, stampTry2] = await Promise.all([
+      api("/api/strata/stamp", {
+        method: "POST",
+        body: JSON.stringify({
+          deviceId: painter,
+          centerCellIndex: 100,
+          previewDataUrl: TINY_PNG,
+          method: "coins",
+        }),
+      }),
+      api("/api/strata/stamp", {
+        method: "POST",
+        body: JSON.stringify({
+          deviceId: painter,
+          centerCellIndex: 100,
+          previewDataUrl: TINY_PNG,
+          method: "coins",
+        }),
+      }),
+    ]);
+    expect(stampTry1.ok !== stampTry2.ok).toBe(true);
+    const coinStamp = stampTry1.ok ? stampTry1 : stampTry2;
+    expect(coinStamp.ok).toBe(true);
+    expect(coinStamp.json.coins).toBe(25 - STAMP_COIN_COST); // 5 coins left
+    expect(coinStamp.json.charityTotalPence).toBe(charityPreRefill + 2 * COIN_SPONSOR_MATCH_PENCE);
+    const rejectedStampId = coinStamp.json.stampId;
+
+    // Pending stamp MUST stay hidden from activeStamps & image endpoint returns 404
+    const preReview = await api(`/api/strata/state?deviceId=${viewer}`);
+    expect(preReview.json.activeStamps.some((s: any) => s.id === rejectedStampId)).toBe(false);
+    const unapprovedImg = await fetch(`${BASE}/api/strata/stamps/${rejectedStampId}/image`);
+    expect(unapprovedImg.status).toBe(404);
+
+    // Host REJECTS coin stamp -> coins refunded!
+    const rejectCoin = await api(`/api/strata/host/stamps/${rejectedStampId}/review`, {
+      method: "POST",
+      headers: { "X-Strata-Host-Token": hostToken },
+      body: JSON.stringify({ approve: false }),
+    });
+    expect(rejectCoin.ok).toBe(true);
+    expect(rejectCoin.json.refundedCoins).toBe(STAMP_COIN_COST);
+
+    const painterAfterRefund = await api(`/api/strata/state?deviceId=${painter}`);
+    expect(painterAfterRefund.json.player.coins).toBe(25);
+    expect(
+      painterAfterRefund.json.player.toasts.some((t: string) => t.includes("Not approved"))
+    ).toBe(true);
+
+    // Re-submit single-tile coin stamp on tile 101 and APPROVE it
+    const coinStamp2 = await api("/api/strata/stamp", {
       method: "POST",
       body: JSON.stringify({
         deviceId: painter,
-        centerCellIndex: 100,
-        quantisedCells: [
-          [100, 1],
-          [101, 2],
-        ],
-        previewDataUrl: tinyPng,
+        centerCellIndex: 101,
+        previewDataUrl: TINY_PNG,
+        method: "coins",
       }),
     });
-    expect(stampRes.ok).toBe(true);
-    const stampId = stampRes.json.stampId;
+    expect(coinStamp2.ok).toBe(true);
+    const approvedStampId = coinStamp2.json.stampId;
 
-    // Stamp MUST stay hidden before approval
-    const preApprove = await api(`/api/strata/state?deviceId=${viewer}&roundId=${roundId}&sinceVersion=${vPreStamp}`);
-    expect(preApprove.json.round.version).toBe(vPreStamp);
-
-    // Host approves stamp
-    const approve = await api(`/api/strata/host/stamps/${stampId}/review`, {
+    const approveRes = await api(`/api/strata/host/stamps/${approvedStampId}/review`, {
       method: "POST",
       headers: { "X-Strata-Host-Token": hostToken },
       body: JSON.stringify({ approve: true }),
     });
-    expect(approve.ok).toBe(true);
+    expect(approveRes.ok).toBe(true);
 
-    // Now visible to everyone
-    const postApprove = await api(`/api/strata/state?deviceId=${viewer}&roundId=${roundId}&sinceVersion=${vPreStamp}`);
-    const paintMap = new Map(postApprove.json.sync.paintChanges);
-    expect(paintMap.get(100)).toBe(1);
-    expect(paintMap.get(101)).toBe(2);
+    // Approved stamp appears in activeStamps for viewer and serves binary PNG
+    const postApprove = await api(`/api/strata/state?deviceId=${viewer}`);
+    const liveStamp = postApprove.json.activeStamps.find((s: any) => s.id === approvedStampId);
+    expect(liveStamp).toBeTruthy();
+    expect(liveStamp.cellIndex).toBe(101);
+    const approvedImg = await fetch(`${BASE}${liveStamp.imageUrl}`);
+    expect(approvedImg.status).toBe(200);
+    expect(approvedImg.headers.get("content-type")).toContain("image/png");
+
+    // Break tile 101 -> stamp disappears automatically
+    const breakTile = await api("/api/strata/batch", {
+      method: "POST",
+      body: JSON.stringify({
+        roundId,
+        deviceId: viewer,
+        batchId: `break_stamp_${Date.now()}`,
+        taps: [{ cellIndex: 101, ts: Date.now() }],
+      }),
+    });
+    expect(breakTile.ok).toBe(true);
+    expect(breakTile.json.activeStamps.some((s: any) => s.id === approvedStampId)).toBe(false);
+
+    // Paid demo stamp (0.49 GBP -> +15p charity) -> host rejects -> "Not approved" toast, 0 coin refund
+    const charityPreDemoStamp = breakTile.json.charityTotalPence;
+    const demoStamp = await api("/api/strata/stamp", {
+      method: "POST",
+      body: JSON.stringify({
+        deviceId: painter,
+        centerCellIndex: 102,
+        previewDataUrl: TINY_PNG,
+        method: "demo_paid",
+      }),
+    });
+    expect(demoStamp.ok).toBe(true);
+    expect(demoStamp.json.charityTotalPence).toBe(charityPreDemoStamp + STAMP_CHARITY_PENCE);
+
+    const rejectDemo = await api(`/api/strata/host/stamps/${demoStamp.json.stampId}/review`, {
+      method: "POST",
+      headers: { "X-Strata-Host-Token": hostToken },
+      body: JSON.stringify({ approve: false }),
+    });
+    expect(rejectDemo.ok).toBe(true);
+    expect(rejectDemo.json.refundedCoins).toBe(0);
+
+    const painterAfterDemoReject = await api(`/api/strata/state?deviceId=${painter}`);
+    expect(painterAfterDemoReject.json.player.toasts).toContain("Not approved");
 
     // Host wipe all graffiti
-    const vPreWipe = postApprove.json.round.version;
+    const vPreWipe = painterAfterDemoReject.json.round.version;
     const wipe = await api("/api/strata/host/graffiti/wipe", {
       method: "POST",
       headers: { "X-Strata-Host-Token": hostToken },
       body: JSON.stringify({}),
     });
     expect(wipe.ok).toBe(true);
-    expect(wipe.json.wipedCells).toBeGreaterThanOrEqual(6);
+    expect(wipe.json.wipedCells).toBeGreaterThanOrEqual(10);
 
     const postWipe = await api(`/api/strata/state?deviceId=${viewer}&roundId=${roundId}&sinceVersion=${vPreWipe}`);
     const wipedMap = new Map(postWipe.json.sync.paintChanges);
-    expect(wipedMap.get(80)).toBe(0);
-    expect(wipedMap.get(100)).toBe(0);
+    expect(wipedMap.get(51)).toBe(0);
   });
 
-  it("6. Nickname report appears on /host; Simulated crowd works; Core reveal fires once only with claim code & prize choice", async () => {
+  it("6. Nickname report appears on /host; Simulated crowd works; Core reveal at index 1250 fires once only with claim code & Shar CSV export", async () => {
     const badPlayer = `test_bad_${Date.now()}`;
     const reporter = `test_rep_${Date.now()}`;
     await api(`/api/strata/state?deviceId=${badPlayer}&nickname=Noisy%20Fox`);
@@ -345,7 +565,7 @@ describe("Strata end-to-end multiplayer & resilience verification", () => {
       expect(f.ok).toBe(true);
     }
 
-    // Two players race to break the 60 HP Core concurrently (using Chisel / Surge)
+    // Two players race to break the 60 HP Core at CORE_CELL_INDEX (1250)
     const racer1 = `test_racer1_${Date.now()}`;
     const racer2 = `test_racer2_${Date.now()}`;
     await api("/api/strata/workshop/buy", {
@@ -361,7 +581,6 @@ describe("Strata end-to-end multiplayer & resilience verification", () => {
       body: JSON.stringify({ deviceId: racer2, powerupId: "chisel", method: "demo_paid" }),
     });
 
-    // Each Chisel tap during Surge deals 5 * 2 = 10 dmg; 5 Chisel + 2 normal = 54 dmg each
     const now = Date.now();
     await Promise.all([
       api("/api/strata/batch", {
@@ -371,7 +590,11 @@ describe("Strata end-to-end multiplayer & resilience verification", () => {
           deviceId: racer1,
           nickname: "Swift Wren",
           batchId: `core1_${now}`,
-          taps: Array.from({ length: 7 }, (_, i) => ({ cellIndex: 1200, ts: now - 600 + i * 80 })),
+          taps: Array.from({ length: 7 }, (_, i) => ({
+            cellIndex: CORE_CELL_INDEX,
+            ts: now - 600 + i * 80,
+            useChisel: true,
+          })),
         }),
       }),
       api("/api/strata/batch", {
@@ -381,7 +604,11 @@ describe("Strata end-to-end multiplayer & resilience verification", () => {
           deviceId: racer2,
           nickname: "Amber Seal",
           batchId: `core2_${now}`,
-          taps: Array.from({ length: 7 }, (_, i) => ({ cellIndex: 1200, ts: now - 600 + i * 80 })),
+          taps: Array.from({ length: 7 }, (_, i) => ({
+            cellIndex: CORE_CELL_INDEX,
+            ts: now - 600 + i * 80,
+            useChisel: true,
+          })),
         }),
       }),
     ]);
@@ -393,7 +620,6 @@ describe("Strata end-to-end multiplayer & resilience verification", () => {
 
     expect(r1.json.round.status).toBe("completed");
     expect(r2.json.round.status).toBe("completed");
-    // Exactly ONE winner!
     const r1Won = r1.json.round.winner.isMe;
     const r2Won = r2.json.round.winner.isMe;
     expect(r1Won !== r2Won).toBe(true);
@@ -408,7 +634,7 @@ describe("Strata end-to-end multiplayer & resilience verification", () => {
     });
     expect(choice.ok).toBe(true);
 
-    // Host marks delivered & exports CSV
+    // Host marks delivered & exports Shar CSV
     const deliv = await api("/api/strata/host/prize-delivered", {
       method: "POST",
       headers: { "X-Strata-Host-Token": hostToken },
@@ -419,6 +645,7 @@ describe("Strata end-to-end multiplayer & resilience verification", () => {
       headers: { "X-Strata-Host-Token": hostToken },
     });
     expect(csv.ok).toBe(true);
+    expect(csv.headers.get("content-disposition")).toContain("shar-round-summary.csv");
     expect(String(csv.json)).toContain("round_id,status,total_taps");
     expect(String(csv.json)).toContain("split,yes");
 
