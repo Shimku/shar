@@ -24,9 +24,9 @@ function isReadStatement(query: unknown): boolean {
 function createDb(uri: string) {
   const pool = mysql.createPool({
     uri,
-    connectionLimit: 10,
+    connectionLimit: 25,
     // mysql2 closes idle connections only when maxIdle is below connectionLimit.
-    maxIdle: 5,
+    maxIdle: 10,
     idleTimeout: IDLE_TIMEOUT_MS,
   });
 
