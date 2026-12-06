@@ -21,10 +21,15 @@ import {
 } from "lucide-react";
 import {
   ALL_LAYERS,
+  HOST_POLL_MS,
   computeAutoBalance,
   formatGbpSymbol,
+  parseDemoSize,
+  parseSimSpeed,
+  type DemoSize,
 } from "@shared/strata";
 import { hostHeaders, setHostToken } from "@/strata/clientApi";
+import { startSyncLoop } from "@/strata/syncLoop";
 
 interface HostDashboard {
   round: {
@@ -47,9 +52,12 @@ interface HostDashboard {
     simEnabled: boolean;
     simPlayerCount: number;
     simTapRate: number;
+    simSpeed: 1 | 2 | 4;
+    demoSize: DemoSize;
     totalTaps: number;
     graffitiWipes: number;
     layersBrokenCount: number;
+    prizeDrawStartedAt: number;
   };
   charityTotalPence: number;
   roundCharityPence: number;
@@ -73,6 +81,8 @@ interface HostDashboard {
     playersSeen10s: number;
     reqPerSec: number;
     medianLatencyMs: number;
+    tapsPerMin: number;
+    tilesLeft: number;
   };
 }
 
@@ -91,9 +101,12 @@ export default function Host() {
   const [charityDraft, setCharityDraft] = useState("");
   const [copySyncedRoundId, setCopySyncedRoundId] = useState<number>(0);
 
-  const [simCount, setSimCount] = useState(20);
-  const [simRate, setSimRate] = useState(2.0);
+  const [simCount, setSimCount] = useState(0);
+  const [simRate, setSimRate] = useState(1.0);
+  const [simSpeed, setSimSpeed] = useState<1 | 2 | 4>(1);
+  const [demoSize, setDemoSize] = useState<DemoSize>("full");
   const [simSynced, setSimSynced] = useState(false);
+  const [reconnecting, setReconnecting] = useState(false);
 
   const [confirmAction, setConfirmAction] = useState<null | "reset" | "wipe_all">(null);
 
@@ -112,7 +125,7 @@ export default function Host() {
         setAuthorized(false);
         return;
       }
-      if (!res.ok) return;
+      if (!res.ok) throw new Error("dashboard poll failed");
       const data = await res.json();
       setAuthorized(true);
       setDash(data as HostDashboard);
@@ -122,12 +135,14 @@ export default function Host() {
         setCopySyncedRoundId(data.round.id);
       }
       if (!simSynced) {
-        setSimCount(data.round.simPlayerCount);
+        setSimCount(Math.max(0, Math.min(30, data.round.simPlayerCount)));
         setSimRate(data.round.simTapRate);
+        setSimSpeed(parseSimSpeed(data.round.simSpeed ?? data.round.simTapRate));
+        setDemoSize(parseDemoSize(data.round.demoSize));
         setSimSynced(true);
       }
     } catch {
-      // ignore transient poll failure
+      throw new Error("dashboard poll failed");
     }
   }, [copySyncedRoundId, simSynced]);
 
@@ -143,9 +158,12 @@ export default function Host() {
 
   useEffect(() => {
     if (!authorized) return;
-    void fetchDash();
-    const id = window.setInterval(() => void fetchDash(), 2000);
-    return () => window.clearInterval(id);
+    return startSyncLoop({
+      intervalMs: HOST_POLL_MS,
+      pauseWhenHidden: true,
+      tick: fetchDash,
+      onStatus: (status) => setReconnecting(status === "reconnecting"),
+    });
   }, [authorized, fetchDash]);
 
   const handlePinSubmit = async (e: React.FormEvent) => {
@@ -262,7 +280,12 @@ export default function Host() {
               <h1 className="text-base font-medium text-white truncate">Shar Host</h1>
               {r && (
                 <span className="rounded-full bg-white/10 px-2.5 py-0.5 text-[11px] text-slate-300 shrink-0">
-                  #{r.id} · {r.status}
+                  #{r.id}, {r.status}
+                </span>
+              )}
+              {reconnecting && (
+                <span className="rounded-full border border-black/20 bg-white px-2.5 py-0.5 text-[11px] text-black shrink-0">
+                  Reconnecting
                 </span>
               )}
             </div>
@@ -314,13 +337,208 @@ export default function Host() {
       )}
 
       <main className="max-w-6xl mx-auto px-3.5 sm:px-4 pt-5 space-y-5">
+        <section className="rounded-3xl border border-black/10 bg-white text-black p-4 sm:p-5 space-y-4">
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-sm font-medium">Demo</h2>
+            <p className="text-[11px] text-black/50">2 to 10 minutes. Phone friendly.</p>
+          </div>
+
+          <div>
+            <p className="text-xs text-black/60 mb-2">Demo size</p>
+            <div className="grid grid-cols-3 gap-2">
+              {(["small", "medium", "full"] as DemoSize[]).map((size) => (
+                <button
+                  key={size}
+                  type="button"
+                  onClick={() => {
+                    setDemoSize(size);
+                    void postHost("new-round", {
+                      expectedPlayers: size === "small" ? 8 : size === "medium" ? 16 : 30,
+                      targetMinutes: size === "small" ? 3 : size === "medium" ? 5 : 8,
+                      useDemoDefault1x: true,
+                      demoSize: size,
+                      simEnabled: simCount > 0,
+                      simPlayerCount: simCount,
+                      simTapRate: simRate,
+                    }).then((d) => {
+                      if (d.ok) notify(`New ${size} round`);
+                    });
+                  }}
+                  className={`min-h-[48px] rounded-full border text-xs font-medium ${
+                    demoSize === size
+                      ? "bg-[#D71921] text-white border-[#D71921]"
+                      : "bg-white text-black border-black/20"
+                  }`}
+                >
+                  {size === "small" ? "Small" : size === "medium" ? "Medium" : "Full"}
+                </button>
+              ))}
+            </div>
+            <p className="text-[11px] text-black/50 mt-1.5">
+              {demoSize === "small"
+                ? "About 40 tiles per layer, 3 layers plus Core."
+                : demoSize === "medium"
+                ? "About 120 tiles per layer, 5 layers plus Core."
+                : "Full sphere."}
+            </p>
+          </div>
+
+          <label className="block text-xs text-black/70 space-y-1.5">
+            <div className="flex justify-between">
+              <span>Bots</span>
+              <span className="tabular-nums font-medium">{simCount}</span>
+            </div>
+            <input
+              type="range"
+              min={0}
+              max={30}
+              value={simCount}
+              onChange={(e) => setSimCount(Number(e.target.value))}
+              onPointerUp={() =>
+                void postHost("sim", {
+                  simEnabled: simCount > 0,
+                  simPlayerCount: simCount,
+                  simSpeed,
+                }).then((d) => {
+                  if (d.ok) notify(simCount > 0 ? `${simCount} bots` : "Bots off");
+                })
+              }
+              className="w-full accent-[#D71921]"
+            />
+          </label>
+
+          <div>
+            <p className="text-xs text-black/60 mb-2">Speed</p>
+            <div className="grid grid-cols-3 gap-2">
+              {([1, 2, 4] as const).map((spd) => (
+                <button
+                  key={spd}
+                  type="button"
+                  onClick={() => {
+                    setSimSpeed(spd);
+                    setSimRate(spd);
+                    void postHost("sim", {
+                      simEnabled: simCount > 0,
+                      simPlayerCount: simCount,
+                      simSpeed: spd,
+                    });
+                  }}
+                  className={`min-h-[48px] rounded-full border text-xs font-medium ${
+                    simSpeed === spd
+                      ? "bg-black text-white border-black"
+                      : "bg-white text-black border-black/20"
+                  }`}
+                >
+                  x{spd}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={() =>
+                postHost("surge").then((d) => {
+                  if (d.ok) notify("Surge started");
+                })
+              }
+              className="min-h-[48px] rounded-full bg-[#D71921] text-white text-xs font-semibold"
+            >
+              Start Surge
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                postHost("break-layer", { percent: 25 }).then((d) => {
+                  if (d.ok) notify("Broke 25% of the layer");
+                })
+              }
+              className="min-h-[48px] rounded-full border border-black/20 text-xs font-medium"
+            >
+              Break 25% of current layer
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                postHost("force-next-layer").then((d) => {
+                  if (d.ok) notify("Layer cleared");
+                })
+              }
+              className="min-h-[48px] rounded-full border border-black/20 text-xs font-medium"
+            >
+              Clear current layer
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                postHost("reveal-core").then((d) => {
+                  if (d.ok) notify("Core revealed");
+                })
+              }
+              className="min-h-[48px] rounded-full border border-black/20 text-xs font-medium"
+            >
+              Reveal Core
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                postHost("prize-draw").then((d) => {
+                  if (d.ok) notify(d.revealedCore ? "Core revealed, draw started" : "Prize draw started");
+                })
+              }
+              className="min-h-[48px] rounded-full border border-black/20 text-xs font-medium"
+            >
+              Start prize draw
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                postHost("new-round", {
+                  expectedPlayers: demoSize === "small" ? 8 : demoSize === "medium" ? 16 : 30,
+                  targetMinutes: demoSize === "small" ? 3 : demoSize === "medium" ? 5 : 8,
+                  useDemoDefault1x: true,
+                  demoSize,
+                  simEnabled: simCount > 0,
+                  simPlayerCount: simCount,
+                  simTapRate: simRate,
+                }).then((d) => {
+                  if (d.ok) notify(`Round #${d.roundId}`);
+                })
+              }
+              className="min-h-[48px] rounded-full bg-black text-white text-xs font-semibold"
+            >
+              New round
+            </button>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1">
+            <div className="rounded-2xl border border-black/10 p-3">
+              <p className="text-[11px] text-black/50">Players online</p>
+              <p className="text-lg tabular-nums mt-0.5">{dash?.health.playersSeen10s ?? 0}</p>
+            </div>
+            <div className="rounded-2xl border border-black/10 p-3">
+              <p className="text-[11px] text-black/50">Taps/min</p>
+              <p className="text-lg tabular-nums mt-0.5">{dash?.health.tapsPerMin ?? 0}</p>
+            </div>
+            <div className="rounded-2xl border border-black/10 p-3">
+              <p className="text-[11px] text-black/50">Current layer</p>
+              <p className="text-lg mt-0.5 truncate">{currentLayerName}</p>
+            </div>
+            <div className="rounded-2xl border border-black/10 p-3">
+              <p className="text-[11px] text-black/50">Tiles left</p>
+              <p className="text-lg tabular-nums mt-0.5">{dash?.health.tilesLeft ?? 0}</p>
+            </div>
+          </div>
+        </section>
+
         {/* Winner Card */}
         {r?.status === "completed" && (
           <section className="rounded-3xl bg-amber-500/10 border border-amber-400/35 p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div>
               <p className="text-xs uppercase tracking-widest text-amber-300">Winner</p>
               <h2 className="text-xl sm:text-2xl font-light text-white mt-1">
-                {r.winnerNickname || "Unknown"} ·{" "}
+                {r.winnerNickname || "Unknown"},{" "}
                 <span className="font-mono font-semibold text-amber-200">{r.claimCode}</span>
               </h2>
               <p className="text-xs text-slate-300 mt-1">
@@ -358,7 +576,7 @@ export default function Host() {
             <p className="text-xs text-slate-400">Layer</p>
             <p className="text-lg sm:text-xl font-light text-white mt-1">{currentLayerName}</p>
             <p className="text-[11px] sm:text-xs text-slate-400 mt-1 tabular-nums">
-              {r?.totalTaps.toLocaleString() ?? 0} taps · v{r?.version ?? 0}
+              {r?.totalTaps.toLocaleString() ?? 0} taps, v{r?.version ?? 0}
             </p>
           </div>
           <div className="rounded-2xl strata-glass p-3.5 sm:p-4">
@@ -370,7 +588,7 @@ export default function Host() {
               {dash?.health.playersSeen10s ?? 0}
             </p>
             <p className="text-[11px] sm:text-xs text-slate-400 mt-1 tabular-nums">
-              {dash?.health.reqPerSec ?? 0} req/s · {dash?.health.medianLatencyMs ?? 0} ms
+              {dash?.health.reqPerSec ?? 0} req/s, {dash?.health.medianLatencyMs ?? 0} ms
             </p>
           </div>
           <div className="rounded-2xl strata-glass p-3.5 sm:p-4">
@@ -556,78 +774,11 @@ export default function Host() {
               <div className="flex items-center justify-between gap-3">
                 <h2 className="text-sm font-medium text-white flex items-center gap-2">
                   <Users className="w-4 h-4 text-sky-300" />
-                  Crowd sim
+                  Bots
                 </h2>
-                <button
-                  type="button"
-                  onClick={() =>
-                    postHost("sim", {
-                      simEnabled: !r?.simEnabled,
-                      simPlayerCount: simCount,
-                      simTapRate: simRate,
-                    }).then((d) => {
-                      if (d.ok) notify(d.simEnabled ? "Sim on" : "Sim off");
-                    })
-                  }
-                  className={`min-h-[44px] px-4 rounded-xl text-xs font-semibold shrink-0 transition ${
-                    r?.simEnabled
-                      ? "bg-sky-400 text-slate-950"
-                      : "bg-white/10 text-white hover:bg-white/15"
-                  }`}
-                >
-                  {r?.simEnabled ? "Sim ON" : "Sim OFF"}
-                </button>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <label className="text-xs text-slate-300 space-y-1.5">
-                  <div className="flex justify-between">
-                    <span>Sim players</span>
-                    <span className="tabular-nums text-white font-medium">{simCount}</span>
-                  </div>
-                  <input
-                    type="range"
-                    min={1}
-                    max={60}
-                    value={simCount}
-                    onChange={(e) => setSimCount(Number(e.target.value))}
-                    onPointerUp={() =>
-                      r?.simEnabled &&
-                      void postHost("sim", {
-                        simEnabled: true,
-                        simPlayerCount: simCount,
-                        simTapRate: simRate,
-                      })
-                    }
-                    className="w-full accent-sky-400"
-                  />
-                </label>
-
-                <label className="text-xs text-slate-300 space-y-1.5">
-                  <div className="flex justify-between">
-                    <span>Taps / s each</span>
-                    <span className="tabular-nums text-white font-medium">
-                      {simRate.toFixed(1)}
-                    </span>
-                  </div>
-                  <input
-                    type="range"
-                    min={0.5}
-                    max={6}
-                    step={0.5}
-                    value={simRate}
-                    onChange={(e) => setSimRate(Number(e.target.value))}
-                    onPointerUp={() =>
-                      r?.simEnabled &&
-                      void postHost("sim", {
-                        simEnabled: true,
-                        simPlayerCount: simCount,
-                        simTapRate: simRate,
-                      })
-                    }
-                    className="w-full accent-sky-400"
-                  />
-                </label>
+                <p className="text-[11px] text-slate-400">
+                  {r?.simEnabled ? `${simCount} bots at x${simSpeed}` : "Off. Use the Demo panel."}
+                </p>
               </div>
             </div>
 
@@ -782,7 +933,7 @@ export default function Host() {
                       </span>
                       {p.isSim && (
                         <span className="ml-2 rounded bg-sky-500/20 text-sky-200 px-1.5 py-0.5 text-[10px]">
-                          Sim
+                          Bot
                         </span>
                       )}
                       {p.isRemoved && (
