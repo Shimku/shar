@@ -102,10 +102,11 @@ export const strataPlayers = mysqlTable(
     rateWindowTaps: int("rateWindowTaps").default(0).notNull(),
     chiselCharges: int("chiselCharges").default(0).notNull(),
     shockwaveCharges: int("shockwaveCharges").default(0).notNull(),
-    paintTank: int("paintTank").default(20).notNull(),
+    paintTank: int("paintTank").default(100).notNull(),
     paintTankUpdatedAt: bigint("paintTankUpdatedAt", { mode: "number" }).default(0).notNull(),
     oddOneOutStreak: int("oddOneOutStreak").default(0).notNull(),
     lastOddOneOutAt: bigint("lastOddOneOutAt", { mode: "number" }).default(0).notNull(),
+    lastGameType: varchar("lastGameType", { length: 32 }),
     lastBrushAt: bigint("lastBrushAt", { mode: "number" }).default(0).notNull(),
     brushTimestampsJson: varchar("brushTimestampsJson", { length: 256 }).default("[]").notNull(),
     pendingToastsJson: text("pendingToastsJson").notNull(),
@@ -278,7 +279,8 @@ export const strataOddAttempts = mysqlTable("strata_odd_attempts", {
   token: varchar("token", { length: 48 }).notNull().unique(),
   roundId: int("roundId").notNull(),
   deviceId: varchar("deviceId", { length: 64 }).notNull(),
-  answersJson: varchar("answersJson", { length: 64 }).notNull(),
+  gameType: varchar("gameType", { length: 32 }).default("colour_clash").notNull(),
+  answersJson: text("answersJson").notNull(),
   completed: boolean("completed").default(false).notNull(),
   createdAt: bigint("createdAt", { mode: "number" }).notNull(),
 });
@@ -365,3 +367,56 @@ export const strataMetrics = mysqlTable(
     createdIdx: index("strata_metrics_created_idx").on(table.createdAt),
   })
 );
+
+/**
+ * Freehand brush strokes per tile (128x128 UV space, synced via versioned polling).
+ */
+export const strataDrawStrokes = mysqlTable(
+  "strata_draw_strokes",
+  {
+    id: int("id").autoincrement().primaryKey(),
+    roundId: int("roundId").notNull(),
+    version: int("version").notNull(),
+    cellIndex: int("cellIndex").notNull(),
+    deviceId: varchar("deviceId", { length: 64 }).notNull(),
+    colorIndex: int("colorIndex").notNull(),
+    brushSize: int("brushSize").default(1).notNull(),
+    pointsJson: text("pointsJson").notNull(),
+    erased: boolean("erased").default(false).notNull(),
+    createdAt: timestamp("createdAt").defaultNow().notNull(),
+  },
+  (table) => ({
+    roundVersionIdx: index("strata_draw_strokes_round_ver_idx").on(table.roundId, table.version),
+    roundCellIdx: index("strata_draw_strokes_round_cell_idx").on(table.roundId, table.cellIndex),
+    roundDeviceIdx: index("strata_draw_strokes_round_dev_idx").on(table.roundId, table.deviceId),
+  })
+);
+
+/**
+ * Multi-variant uploaded audio clips per logical sound slot.
+ */
+export const strataSoundVariants = mysqlTable(
+  "strata_sound_variants",
+  {
+    id: int("id").autoincrement().primaryKey(),
+    slotKey: varchar("slotKey", { length: 64 }).notNull(),
+    storageKey: varchar("storageKey", { length: 255 }).notNull(),
+    publicUrl: varchar("publicUrl", { length: 512 }).notNull(),
+    mimeType: varchar("mimeType", { length: 64 }).notNull(),
+    fileName: varchar("fileName", { length: 160 }).notNull(),
+    sizeBytes: int("sizeBytes").notNull(),
+    createdAt: timestamp("createdAt").defaultNow().notNull(),
+  },
+  (table) => ({
+    slotIdx: index("strata_sound_variants_slot_idx").on(table.slotKey),
+  })
+);
+
+/**
+ * Per-slot mixer volume levels persisted for /host/sounds and live clients.
+ */
+export const strataSoundSettings = mysqlTable("strata_sound_settings", {
+  slotKey: varchar("slotKey", { length: 64 }).primaryKey(),
+  volume: double("volume").default(1).notNull(),
+  updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+});

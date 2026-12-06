@@ -1,39 +1,34 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Link } from "wouter";
 import {
-  CHISEL_DAMAGE,
-  COIN_SPONSOR_MATCH_PENCE,
   COMBO_MILESTONES,
   COMBO_WINDOW_MS,
   CORE_CELL_INDEX,
   CORE_LAYER,
+  INK_TANK_MAX,
+  INK_TANK_REFILL_INTERVAL_MS,
   MAX_TAPS_PER_SECOND,
-  PAINT_TANK_MAX,
-  PAINT_TANK_REFILL_INTERVAL_MS,
   SHELL_LAYERS,
-  SHOCKWAVE_RING_COUNT,
-  SPONSOR_MATCH_LABEL,
-  STAMP_CHARITY_PENCE,
-  STAMP_CHARITY_PERCENT,
+  SHOCKWAVE_BREAK_COUNT,
   STAMP_COIN_COST,
   STAMP_PRICE_PENCE,
   TOTAL_SHELL_CELLS,
   base64ToUint8,
   computeCurrentLayer,
   countRemainingInLayer,
-  createEmptyGraffiti,
   createInitialCellHp,
   formatGbp,
   getLayerForCell,
   getNearestCellsInLayer,
+  type BatchDrawStrokeInput,
+  type BatchEraseOpInput,
+  type DrawBrushSize,
+  type DrawStrokeItem,
   type LayerKey,
 } from "@shared/strata";
 import {
   Coins,
-  Flame,
   Hammer,
   Paintbrush,
-  Settings,
   Sparkles,
   User,
   Volume2,
@@ -53,20 +48,15 @@ import {
   getOrCreateDeviceId,
   getStoredNickname,
   getStoredPrefs,
-  hasSeenOnboarding,
-  hasSeenPaintHint,
   loadPendingBatches,
   makeBatchId,
-  markOnboardingSeen,
-  markPaintHintSeen,
   savePendingBatches,
   saveStoredPrefs,
   setStoredNickname,
   triggerHaptic,
   type PendingBatchPayload,
-  type QueuedPaintStroke,
   type QueuedTap,
-  type StrataPrefs,
+  type SharPrefs,
 } from "@/strata/clientApi";
 import { WorkshopSheet } from "@/strata/WorkshopSheet";
 import { GraffitiDrawer, type PreparedStamp } from "@/strata/GraffitiDrawer";
@@ -102,19 +92,66 @@ const HEX_CLIP_STYLE: React.CSSProperties = {
   clipPath: "polygon(50% 2%, 95% 26%, 95% 74%, 50% 98%, 5% 74%, 5% 26%)",
 };
 
+function pointToSegDistSq(
+  px: number,
+  py: number,
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number
+): number {
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq <= 0.0001) {
+    const ox = px - x1;
+    const oy = py - y1;
+    return ox * ox + oy * oy;
+  }
+  const t = Math.max(0, Math.min(1, ((px - x1) * dx + (py - y1) * dy) / lenSq));
+  const projX = x1 + t * dx;
+  const projY = y1 + t * dy;
+  const ox = px - projX;
+  const oy = py - projY;
+  return ox * ox + oy * oy;
+}
+
+function strokeHitByEraser(
+  points: number[],
+  ex: number,
+  ey: number,
+  radius: number
+): boolean {
+  const rSq = radius * radius;
+  if (points.length < 2) return false;
+  if (points.length === 2) {
+    const dx = points[0] - ex;
+    const dy = points[1] - ey;
+    return dx * dx + dy * dy <= rSq;
+  }
+  for (let i = 2; i < points.length; i += 2) {
+    if (
+      pointToSegDistSq(ex, ey, points[i - 2], points[i - 1], points[i], points[i + 1]) <= rSq
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export default function Home() {
   const deviceId = useMemo(() => getOrCreateDeviceId(), []);
   const sphereRef = useRef<SphereCanvasHandle | null>(null);
 
-  // Authoritative + optimistic typed arrays
+  // Authoritative + optimistic state refs
   const cellHpRef = useRef<Uint8Array>(createInitialCellHp([1, 2, 3, 4, 5]));
-  const graffitiRef = useRef<Uint8Array>(createEmptyGraffiti());
   const activeStampsRef = useRef<ActiveStampInfo[]>([]);
+  const strokesByCellRef = useRef<Map<number, DrawStrokeItem[]>>(new Map());
+  const strokeByIdRef = useRef<Map<number, DrawStrokeItem>>(new Map());
   const practiceHpRef = useRef<Uint8Array>(createInitialCellHp([1, 2, 3, 4, 5]));
-  const practiceGraffitiRef = useRef<Uint8Array>(createEmptyGraffiti());
   const practiceCoreHpRef = useRef<number>(60);
 
-  const [prefs, setPrefs] = useState<StrataPrefs>(() => getStoredPrefs());
+  const [prefs, setPrefs] = useState<SharPrefs>(() => getStoredPrefs());
   const [nickname, setNickname] = useState<string>(() => getStoredNickname());
   const [round, setRound] = useState<RoundMeta>({
     id: 0,
@@ -124,8 +161,8 @@ export default function Home() {
     layerMaxHp: [1, 2, 3, 4, 5],
     coreHp: 60,
     coreMaxHp: 60,
-    prizeText: "A mystery prize from the host",
-    charityName: "A charity chosen by the crowd",
+    prizeText: "",
+    charityName: "Charity",
     surgeRemainingMs: 0,
     surgeByNickname: null,
     simEnabled: false,
@@ -137,65 +174,77 @@ export default function Home() {
   const [layerRemaining, setLayerRemaining] = useState(SHELL_LAYERS[0].cellCount);
   const [coins, setCoins] = useState(0);
   const [myTaps, setMyTaps] = useState(0);
-  const [combo, setCombo] = useState(0);
   const [chiselCharges, setChiselCharges] = useState(0);
   const [shockwaveCharges, setShockwaveCharges] = useState(0);
   const [charityTotalPence, setCharityTotalPence] = useState(0);
   const [oddCooldownMs, setOddCooldownMs] = useState(0);
-  const [pendingStampStatus, setPendingStampStatus] = useState<"none" | "pending">("none");
 
-  // Paint tank state (20 tiles max, +1 every 3s for free)
-  const [paintTank, setPaintTank] = useState(PAINT_TANK_MAX);
-  const paintTankRef = useRef(PAINT_TANK_MAX);
-  const [paintNextRefillInMs, setPaintNextRefillInMs] = useState(0);
-  const paintNextRefillAtRef = useRef<number>(0);
+  // Targeted power-up arming state
+  const [armedTool, setArmedTool] = useState<"chisel" | "shockwave" | null>(null);
+
+  // Ink tank (100 units max, refills over 30s -> 1 unit / 300ms)
+  const [inkTank, setInkTank] = useState<number>(INK_TANK_MAX);
+  const inkTankRef = useRef<number>(INK_TANK_MAX);
+  const inkLastTickAtRef = useRef<number>(Date.now());
+  const isDrawingRef = useRef<boolean>(false);
   const [refillBusy, setRefillBusy] = useState(false);
-  const lastEmptyToastAtRef = useRef<number>(0);
   const recentLocalCellsRef = useRef<Map<number, number>>(new Map());
 
   // UI modes & sheets
-  const [mode, setMode] = useState<"play" | "paint">("play");
-  const [paintTool, setPaintTool] = useState<"brush" | "stamp">("brush");
+  const [mode, setMode] = useState<"play" | "draw">("play");
+  const [drawTool, setDrawTool] = useState<"brush" | "stamp">("brush");
   const [selectedColor, setSelectedColor] = useState(1);
+  const [brushSize, setBrushSize] = useState<DrawBrushSize>(1);
+  const [rotateLock, setRotateLock] = useState(false);
   const [preparedStamp, setPreparedStamp] = useState<PreparedStamp | null>(null);
   const [stampTargetCell, setStampTargetCell] = useState<number | null>(null);
-  const [stampCheckoutMode, setStampCheckoutMode] = useState<"choose" | "demo_confirm">("choose");
   const [stampBusy, setStampBusy] = useState(false);
 
   const [toolsOpen, setToolsOpen] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [showOnboarding, setShowOnboarding] = useState(() => !hasSeenOnboarding());
-  const [showPaintHint, setShowPaintHint] = useState(() => !hasSeenPaintHint());
 
   // Network health & offline practice
   const [reconnecting, setReconnecting] = useState(false);
-  const [weakSignal, setWeakSignal] = useState(false);
   const [offlinePractice, setOfflinePractice] = useState(false);
   const offlineSinceRef = useRef<number | null>(null);
   const backoffMsRef = useRef<number>(1000);
 
-  // Core reveal cinematic (fires once per completed round)
+  // Core reveal cinematic
   const [showCoreCinematic, setShowCoreCinematic] = useState(false);
   const revealedRoundIdRef = useRef<number>(0);
 
-  // Toast queue (minimal calm floating pill)
+  // Minimal floating toast
   const [toastText, setToastText] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
   const pushToast = useCallback((msg: string) => {
     setToastText(msg);
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = window.setTimeout(() => setToastText(null), 2600);
+    toastTimerRef.current = window.setTimeout(() => setToastText(null), 2200);
   }, []);
 
-  // Sync audio mute with prefs
+  // Disarm automatically if charges run out or leaving Play mode
+  useEffect(() => {
+    if (armedTool === "chisel" && chiselCharges <= 0) setArmedTool(null);
+    if (armedTool === "shockwave" && shockwaveCharges <= 0) setArmedTool(null);
+  }, [armedTool, chiselCharges, shockwaveCharges]);
+
+  useEffect(() => {
+    if (mode !== "play" && armedTool !== null) setArmedTool(null);
+    if (mode !== "draw") {
+      isDrawingRef.current = false;
+      soundEngine.setBrushLoopActive(false);
+    }
+  }, [mode, armedTool]);
+
+  // Sync audio mute
   useEffect(() => {
     soundEngine.setMuted(!prefs.soundEnabled);
     soundEngine.setMasterVolume(0.85);
   }, [prefs.soundEnabled]);
 
-  // Ambient layer crossfade when active layer changes
+  // Ambient layer crossfade
   useEffect(() => {
     if (!prefs.soundEnabled) return;
     const key: LayerKey | null =
@@ -207,40 +256,26 @@ export default function Home() {
     soundEngine.setAmbientLayer(key);
   }, [round.currentLayer, prefs.soundEnabled]);
 
-  // Smooth local paint tank refill tick (+1 tile every 3s when below 20)
+  // Smooth ink tank refill over 30s (1 unit / 300ms when not actively drawing)
   useEffect(() => {
     const id = window.setInterval(() => {
-      if (paintTankRef.current >= PAINT_TANK_MAX) {
-        if (paintNextRefillInMs !== 0) setPaintNextRefillInMs(0);
-        return;
-      }
       const now = Date.now();
-      if (paintNextRefillAtRef.current <= 0) {
-        paintNextRefillAtRef.current = now + PAINT_TANK_REFILL_INTERVAL_MS;
-      }
-      if (now >= paintNextRefillAtRef.current) {
-        const gained =
-          1 + Math.floor((now - paintNextRefillAtRef.current) / PAINT_TANK_REFILL_INTERVAL_MS);
-        const nextVal = Math.min(PAINT_TANK_MAX, paintTankRef.current + gained);
-        paintTankRef.current = nextVal;
-        setPaintTank(nextVal);
-        if (nextVal >= PAINT_TANK_MAX) {
-          paintNextRefillAtRef.current = 0;
-          setPaintNextRefillInMs(0);
-        } else {
-          paintNextRefillAtRef.current += gained * PAINT_TANK_REFILL_INTERVAL_MS;
-          setPaintNextRefillInMs(Math.max(0, paintNextRefillAtRef.current - now));
-        }
-      } else {
-        setPaintNextRefillInMs(Math.max(0, paintNextRefillAtRef.current - now));
-      }
-    }, 250);
+      const dt = now - inkLastTickAtRef.current;
+      inkLastTickAtRef.current = now;
+      if (isDrawingRef.current) return;
+      if (inkTankRef.current >= INK_TANK_MAX) return;
+      const gained = dt / INK_TANK_REFILL_INTERVAL_MS;
+      const next = Math.min(INK_TANK_MAX, inkTankRef.current + gained);
+      inkTankRef.current = next;
+      setInkTank(Math.floor(next));
+    }, 180);
     return () => window.clearInterval(id);
-  }, [paintNextRefillInMs]);
+  }, []);
 
-  // Local tap & paint batching buffers
+  // Local tap & freehand stroke batching buffers
   const stagedTapsRef = useRef<QueuedTap[]>([]);
-  const stagedPaintsRef = useRef<QueuedPaintStroke[]>([]);
+  const stagedStrokesRef = useRef<BatchDrawStrokeInput[]>([]);
+  const stagedEraseOpsRef = useRef<BatchEraseOpInput[]>([]);
   const pendingBatchesRef = useRef<PendingBatchPayload[]>(loadPendingBatches());
   const flushingRef = useRef(false);
   const localRateTimesRef = useRef<number[]>([]);
@@ -248,7 +283,7 @@ export default function Home() {
   const localComboRef = useRef<number>(0);
   const prevLayerRef = useRef<number>(0);
 
-  const updatePrefs = useCallback((patch: Partial<StrataPrefs>) => {
+  const updatePrefs = useCallback((patch: Partial<SharPrefs>) => {
     setPrefs((prev) => {
       const next = { ...prev, ...patch };
       saveStoredPrefs(next);
@@ -266,27 +301,54 @@ export default function Home() {
     }
   }, []);
 
+  const rebuildStrokesByCell = useCallback(() => {
+    const map = new Map<number, DrawStrokeItem[]>();
+    strokeByIdRef.current.forEach((s) => {
+      if (s.erased) return;
+      const list = map.get(s.cellIndex);
+      if (list) list.push(s);
+      else map.set(s.cellIndex, [s]);
+    });
+    strokesByCellRef.current = map;
+  }, []);
+
   const applyServerState = useCallback(
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    (data: any, fromBatch = false) => {
+    (data: any) => {
       if (!data?.round) return;
       const srvRound = data.round as RoundMeta;
       const sync = data.sync;
 
-      // Apply snapshot or delta into cellHpRef / graffitiRef
-      if (sync?.mode === "snapshot" && sync.cellHpB64 && sync.graffitiB64) {
+      let strokesDirty: Set<number> | "all" | null = null;
+
+      if (sync?.mode === "snapshot" && sync.cellHpB64) {
         cellHpRef.current = base64ToUint8(sync.cellHpB64);
-        graffitiRef.current = base64ToUint8(sync.graffitiB64);
+        strokeByIdRef.current.clear();
+        if (Array.isArray(sync.drawStrokes)) {
+          for (const st of sync.drawStrokes as DrawStrokeItem[]) {
+            if (!st.erased) strokeByIdRef.current.set(st.id, st);
+          }
+        }
+        rebuildStrokesByCell();
+        strokesDirty = "all";
       } else if (sync?.mode === "delta") {
         if (Array.isArray(sync.hpChanges)) {
           for (const [idx, val] of sync.hpChanges as [number, number][]) {
             if (idx >= 0 && idx < TOTAL_SHELL_CELLS) cellHpRef.current[idx] = val;
           }
         }
-        if (Array.isArray(sync.paintChanges)) {
-          for (const [idx, val] of sync.paintChanges as [number, number][]) {
-            if (idx >= 0 && idx < TOTAL_SHELL_CELLS) graffitiRef.current[idx] = val;
+        if (Array.isArray(sync.drawStrokeChanges) && sync.drawStrokeChanges.length > 0) {
+          const dirty = new Set<number>();
+          for (const st of sync.drawStrokeChanges as DrawStrokeItem[]) {
+            dirty.add(st.cellIndex);
+            if (st.erased) {
+              strokeByIdRef.current.delete(st.id);
+            } else {
+              strokeByIdRef.current.set(st.id, st);
+            }
           }
+          rebuildStrokesByCell();
+          strokesDirty = dirty;
         }
       }
 
@@ -294,7 +356,7 @@ export default function Home() {
         activeStampsRef.current = data.activeStamps as ActiveStampInfo[];
       }
 
-      // Detect layer collapse from server
+      // Layer collapse feedback
       if (
         prevLayerRef.current < srvRound.currentLayer &&
         prevLayerRef.current < SHELL_LAYERS.length &&
@@ -310,7 +372,7 @@ export default function Home() {
       }
       prevLayerRef.current = srvRound.currentLayer;
 
-      // Detect Core break (single-fire cinematic per round)
+      // Core reveal cinematic
       if (
         srvRound.status === "completed" &&
         srvRound.id > 0 &&
@@ -329,20 +391,15 @@ export default function Home() {
         setCharityTotalPence(data.charityTotalPence);
       }
 
-      // Re-sync 3D sphere (unless currently playing offline practice)
       if (!offlinePractice) {
         const nowTs = Date.now();
         const ignoreLocalSet = new Set<number>();
         recentLocalCellsRef.current.forEach((ts, idx) => {
-          if (nowTs - ts <= 3000) {
-            ignoreLocalSet.add(idx);
-          } else {
-            recentLocalCellsRef.current.delete(idx);
-          }
+          if (nowTs - ts <= 3000) ignoreLocalSet.add(idx);
+          else recentLocalCellsRef.current.delete(idx);
         });
         sphereRef.current?.syncState(
           cellHpRef.current,
-          graffitiRef.current,
           srvRound.layerMaxHp,
           srvRound.currentLayer,
           srvRound.coreHp,
@@ -351,33 +408,30 @@ export default function Home() {
           activeStampsRef.current,
           ignoreLocalSet
         );
+        if (strokesDirty) {
+          sphereRef.current?.syncDrawStrokes(strokesByCellRef.current, strokesDirty);
+        }
         refreshLayerRemaining(cellHpRef.current, srvRound.currentLayer, srvRound.coreHp);
       }
 
       if (data.player) {
         setNickname(data.player.nickname);
         setStoredNickname(data.player.nickname);
-        const noPendingBatches =
+        const noPending =
           stagedTapsRef.current.length === 0 &&
-          stagedPaintsRef.current.length === 0 &&
+          stagedStrokesRef.current.length === 0 &&
+          stagedEraseOpsRef.current.length === 0 &&
           pendingBatchesRef.current.length === 0;
 
-        if (noPendingBatches) {
+        if (noPending) {
           setMyTaps(data.player.taps);
           setCoins(data.player.coins);
-          setCombo(data.player.combo);
           localComboRef.current = data.player.combo;
           setChiselCharges(data.player.chiselCharges ?? 0);
           setShockwaveCharges(data.player.shockwaveCharges ?? 0);
-          if (typeof data.player.paintTank === "number") {
-            paintTankRef.current = data.player.paintTank;
-            setPaintTank(data.player.paintTank);
-            const nextMs = Number(data.player.paintNextRefillInMs ?? 0);
-            paintNextRefillAtRef.current =
-              data.player.paintTank < PAINT_TANK_MAX && nextMs > 0
-                ? Date.now() + nextMs
-                : 0;
-            setPaintNextRefillInMs(nextMs);
+          if (!isDrawingRef.current && typeof data.player.paintTank === "number") {
+            inkTankRef.current = data.player.paintTank;
+            setInkTank(data.player.paintTank);
           }
         } else {
           setCoins((c) => Math.max(c, data.player.coins));
@@ -386,9 +440,6 @@ export default function Home() {
 
         if (typeof data.player.oddCooldownRemainingMs === "number") {
           setOddCooldownMs(data.player.oddCooldownRemainingMs);
-        }
-        if (data.player.pendingStampStatus) {
-          setPendingStampStatus(data.player.pendingStampStatus);
         }
         if (Array.isArray(data.player.toasts) && data.player.toasts.length > 0) {
           pushToast(data.player.toasts[data.player.toasts.length - 1]);
@@ -399,19 +450,24 @@ export default function Home() {
         sphereRef.current?.triggerShockwave(data.shockwaveCells[0]);
       }
     },
-    [offlinePractice, prefs.hapticsEnabled, pushToast, refreshLayerRemaining]
+    [offlinePractice, prefs.hapticsEnabled, pushToast, rebuildStrokesByCell, refreshLayerRemaining]
   );
 
-  // Flush queued batches (idempotent, persisted to localStorage)
+  // Flush queued batches (idempotent, persisted in localStorage)
   const flushQueue = useCallback(async () => {
     if (flushingRef.current) return;
 
-    if (stagedTapsRef.current.length > 0 || stagedPaintsRef.current.length > 0) {
+    if (
+      stagedTapsRef.current.length > 0 ||
+      stagedStrokesRef.current.length > 0 ||
+      stagedEraseOpsRef.current.length > 0
+    ) {
       const nextBatch: PendingBatchPayload = {
         batchId: makeBatchId(),
         roundId: roundRef.current.id || undefined,
         taps: stagedTapsRef.current.splice(0, 24),
-        paintStrokes: stagedPaintsRef.current.splice(0, 24),
+        drawStrokes: stagedStrokesRef.current.splice(0, 16),
+        eraseOps: stagedEraseOpsRef.current.splice(0, 24),
       };
       pendingBatchesRef.current.push(nextBatch);
       savePendingBatches(pendingBatchesRef.current);
@@ -423,7 +479,6 @@ export default function Home() {
     try {
       while (pendingBatchesRef.current.length > 0) {
         const head = pendingBatchesRef.current[0];
-        const t0 = performance.now();
         const res = await fetch("/api/strata/batch", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -434,11 +489,10 @@ export default function Home() {
             batchId: head.batchId,
             sinceVersion: roundRef.current.version || undefined,
             taps: head.taps,
-            paintStrokes: head.paintStrokes,
+            drawStrokes: head.drawStrokes,
+            eraseOps: head.eraseOps,
           }),
         });
-        const elapsed = performance.now() - t0;
-        setWeakSignal(elapsed > 2000);
 
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
@@ -451,7 +505,7 @@ export default function Home() {
         setReconnecting(false);
         setOfflinePractice(false);
 
-        applyServerState(data, true);
+        applyServerState(data);
       }
     } catch {
       const now = Date.now();
@@ -474,19 +528,15 @@ export default function Home() {
     return () => window.clearInterval(id);
   }, [flushQueue]);
 
-  // ~1s HTTP polling loop with exponential backoff + jitter on errors
+  // ~1s HTTP polling loop with exponential backoff + jitter
   useEffect(() => {
     let cancelled = false;
     let timerId: number | null = null;
 
     const poll = async () => {
       if (cancelled) return;
-      const t0 = performance.now();
       try {
-        const params = new URLSearchParams({
-          deviceId,
-          nickname,
-        });
+        const params = new URLSearchParams({ deviceId, nickname });
         if (roundRef.current.id > 0) {
           params.set("roundId", String(roundRef.current.id));
           params.set("sinceVersion", String(roundRef.current.version));
@@ -494,9 +544,6 @@ export default function Home() {
         const res = await fetch(`/api/strata/state?${params.toString()}`, {
           cache: "no-store",
         });
-        const elapsed = performance.now() - t0;
-        setWeakSignal(elapsed > 2000);
-
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
         if (cancelled) return;
@@ -506,9 +553,9 @@ export default function Home() {
         setReconnecting(false);
         if (offlinePractice) {
           setOfflinePractice(false);
-          pushToast("Back on the shared sphere.");
+          pushToast("Reconnected");
         }
-        applyServerState(data, false);
+        applyServerState(data);
         if (pendingBatchesRef.current.length > 0) {
           void flushQueue();
         }
@@ -520,7 +567,6 @@ export default function Home() {
         if (now - offlineSinceRef.current >= 10_000 && !offlinePractice) {
           setOfflinePractice(true);
           practiceHpRef.current = new Uint8Array(cellHpRef.current);
-          practiceGraffitiRef.current = new Uint8Array(graffitiRef.current);
           practiceCoreHpRef.current = Math.max(10, roundRef.current.coreHp || 60);
         }
         backoffMsRef.current = Math.min(8000, Math.round(backoffMsRef.current * 1.5));
@@ -540,90 +586,64 @@ export default function Home() {
     };
   }, [applyServerState, deviceId, flushQueue, nickname, offlinePractice, pushToast]);
 
-  // Combo decay checker (breaks after > 1 second pause)
+  // Combo decay timer
   useEffect(() => {
     const t = window.setInterval(() => {
       if (localComboRef.current > 0 && Date.now() - localLastTapAtRef.current > COMBO_WINDOW_MS) {
         localComboRef.current = 0;
-        setCombo(0);
       }
     }, 250);
     return () => window.clearInterval(t);
   }, []);
 
-  // Single-tile tap or continuous drag paint handler (never breaks tiles)
-  const handleCellPaint = useCallback(
-    (cellIndex: number) => {
-      soundEngine.unlock();
-      if (showOnboarding) {
-        setShowOnboarding(false);
-        markOnboardingSeen();
-      }
-      const curRound = roundRef.current;
-      if (offlinePractice) {
-        pushToast("Reconnect to paint the shared sphere.");
-        return;
-      }
-      if (curRound.status !== "active") {
-        pushToast(
-          curRound.status === "waiting"
-            ? "Waiting for the host to start the round."
-            : curRound.status === "paused"
-            ? "The host paused the round."
-            : "This round is complete."
-        );
-        return;
-      }
-      if (curRound.currentLayer >= SHELL_LAYERS.length || cellIndex >= TOTAL_SHELL_CELLS) {
-        pushToast("You cannot paint the Core.");
-        return;
-      }
-      if (cellHpRef.current[cellIndex] <= 0) return;
-      if (graffitiRef.current[cellIndex] === selectedColor) return;
+  // Freehand draw callbacks
+  const handleDrawActiveChange = useCallback((active: boolean) => {
+    if (active) soundEngine.unlock();
+    isDrawingRef.current = active;
+    soundEngine.setBrushLoopActive(active);
+  }, []);
 
-      if (selectedColor > 0) {
-        if (paintTankRef.current <= 0) {
-          const now = Date.now();
-          if (now - lastEmptyToastAtRef.current > 1800) {
-            lastEmptyToastAtRef.current = now;
-            pushToast("Paint tank empty. Wait 3s or refill for 15 coins.");
-          }
-          return;
-        }
-        const wasFull = paintTankRef.current >= PAINT_TANK_MAX;
-        paintTankRef.current = Math.max(0, paintTankRef.current - 1);
-        setPaintTank(paintTankRef.current);
-        if (wasFull) {
-          paintNextRefillAtRef.current = Date.now() + PAINT_TANK_REFILL_INTERVAL_MS;
-          setPaintNextRefillInMs(PAINT_TANK_REFILL_INTERVAL_MS);
-        }
-      }
+  const handleInkConsume = useCallback((amount: number) => {
+    const next = Math.max(0, inkTankRef.current - amount);
+    inkTankRef.current = next;
+    setInkTank(Math.floor(next));
+  }, []);
 
-      // Optimistic single-tile paint (never touches cellHpRef)
-      graffitiRef.current[cellIndex] = selectedColor;
-      sphereRef.current?.syncState(
-        cellHpRef.current,
-        graffitiRef.current,
-        curRound.layerMaxHp,
-        curRound.currentLayer,
-        curRound.coreHp,
-        curRound.coreMaxHp,
-        false,
-        activeStampsRef.current
-      );
-      soundEngine.playUiEvent("paint_dab");
-      triggerHaptic(6, prefs.hapticsEnabled);
-
-      stagedPaintsRef.current.push({
-        cellIndex,
-        paletteIndex: selectedColor,
-      });
+  const handleStrokeComplete = useCallback(
+    (stroke: BatchDrawStrokeInput) => {
+      if (offlinePractice || roundRef.current.status !== "active") return;
+      stagedStrokesRef.current.push(stroke);
     },
-    [offlinePractice, prefs.hapticsEnabled, pushToast, selectedColor, showOnboarding]
+    [offlinePractice]
   );
 
-  // Refill paint tank for 15 coins (+1p Sponsor match, demo)
-  const handleRefillPaint = useCallback(async () => {
+  const handleEraseStroke = useCallback(
+    (op: BatchEraseOpInput) => {
+      if (offlinePractice || roundRef.current.status !== "active") return;
+      const cellStrokes = strokesByCellRef.current.get(op.cellIndex);
+      if (cellStrokes && cellStrokes.length > 0) {
+        let removedAny = false;
+        const kept: DrawStrokeItem[] = [];
+        for (const st of cellStrokes) {
+          if (st.deviceId === deviceId && strokeHitByEraser(st.points, op.x, op.y, op.radius)) {
+            removedAny = true;
+            if (st.id > 0) strokeByIdRef.current.delete(st.id);
+          } else {
+            kept.push(st);
+          }
+        }
+        if (removedAny) {
+          if (kept.length > 0) strokesByCellRef.current.set(op.cellIndex, kept);
+          else strokesByCellRef.current.delete(op.cellIndex);
+          sphereRef.current?.syncDrawStrokes(strokesByCellRef.current, new Set([op.cellIndex]));
+        }
+      }
+      stagedEraseOpsRef.current.push(op);
+    },
+    [deviceId, offlinePractice]
+  );
+
+  const handleRefillInk = useCallback(async () => {
     soundEngine.unlock();
     setRefillBusy(true);
     try {
@@ -634,27 +654,25 @@ export default function Home() {
       });
       const data = await res.json();
       if (!data.ok) {
-        pushToast(data.error || "Could not refill paint tank.");
+        pushToast(data.error || "Not enough coins");
         return;
       }
       soundEngine.playUiEvent("powerup_buy");
       setCoins(data.coins);
-      paintTankRef.current = data.paintTank;
-      setPaintTank(data.paintTank);
-      paintNextRefillAtRef.current = 0;
-      setPaintNextRefillInMs(0);
+      inkTankRef.current = data.paintTank ?? INK_TANK_MAX;
+      setInkTank(inkTankRef.current);
       if (typeof data.charityTotalPence === "number") {
         setCharityTotalPence(data.charityTotalPence);
       }
-      pushToast(`Paint refilled! +1p added (${SPONSOR_MATCH_LABEL}).`);
+      pushToast("Ink full");
     } catch {
-      pushToast("Connection needed to refill paint.");
+      pushToast("Offline");
     } finally {
       setRefillBusy(false);
     }
   }, [deviceId, pushToast]);
 
-  // Submit single-tile image stamp (20 coins or 0.49 GBP demo)
+  // Instant single-tile image stamp (no approval queue, works on ANY exposed intact tile)
   const submitSingleTileStamp = useCallback(
     async (method: "coins" | "demo_paid") => {
       if (stampTargetCell === null || !preparedStamp) return;
@@ -673,25 +691,35 @@ export default function Home() {
         });
         const data = await res.json();
         if (!data.ok) {
-          pushToast(data.error || "Could not place stamp.");
+          pushToast(data.error || "Could not stamp");
           return;
         }
         soundEngine.playUiEvent("stamp_placed");
-        setPendingStampStatus("pending");
+        if (data.stamp) {
+          const nextStamps = [
+            ...activeStampsRef.current.filter((s) => s.cellIndex !== data.stamp.cellIndex),
+            data.stamp as ActiveStampInfo,
+          ];
+          activeStampsRef.current = nextStamps;
+          sphereRef.current?.syncState(
+            cellHpRef.current,
+            roundRef.current.layerMaxHp,
+            roundRef.current.currentLayer,
+            roundRef.current.coreHp,
+            roundRef.current.coreMaxHp,
+            false,
+            activeStampsRef.current
+          );
+        }
         setPreparedStamp(null);
         setStampTargetCell(null);
-        setStampCheckoutMode("choose");
         if (typeof data.coins === "number") setCoins(data.coins);
         if (typeof data.charityTotalPence === "number") {
           setCharityTotalPence(data.charityTotalPence);
         }
-        pushToast(
-          method === "coins"
-            ? `Stamp sent to host. +1p added (${SPONSOR_MATCH_LABEL}).`
-            : "Stamp sent to host for approval."
-        );
+        pushToast("Stamped");
       } catch {
-        pushToast("Connection needed to place stamp.");
+        pushToast("Offline");
       } finally {
         setStampBusy(false);
       }
@@ -699,25 +727,87 @@ export default function Home() {
     [deviceId, preparedStamp, pushToast, stampTargetCell]
   );
 
-  // Shared helper to execute a tap or quick-fire power-up on a specific cell
-  const executeCellHit = useCallback(
-    (cellIndex: number, powerup: "none" | "chisel" | "shockwave") => {
-      const curRound = roundRef.current;
-      const now = Date.now();
+  const handleStampTilePick = useCallback(
+    (cellIndex: number) => {
+      soundEngine.unlock();
+      if (offlinePractice || roundRef.current.status !== "active") return;
+      if (cellIndex >= TOTAL_SHELL_CELLS || cellHpRef.current[cellIndex] <= 0) return;
+      if (!preparedStamp) {
+        pushToast("Choose image first");
+        return;
+      }
+      setStampTargetCell(cellIndex);
+    },
+    [offlinePractice, preparedStamp, pushToast]
+  );
 
-      // Client-side 8 taps/sec rate guard (drop extras silently)
+  // Execute Play-mode tap or targeted armed power-up on player's chosen tile
+  const handleCellTap = useCallback(
+    (cellIndex: number) => {
+      soundEngine.unlock();
+      const curRound = roundRef.current;
+
+      // Offline practice mode
+      if (offlinePractice) {
+        const pHp = practiceHpRef.current;
+        const pLayer = computeCurrentLayer(pHp, practiceCoreHpRef.current);
+        if (cellIndex === CORE_CELL_INDEX && pLayer === 5) {
+          practiceCoreHpRef.current = Math.max(0, practiceCoreHpRef.current - 1);
+          soundEngine.playTap("core");
+          sphereRef.current?.triggerTapImpact(CORE_CELL_INDEX, 5);
+          if (practiceCoreHpRef.current === 0) {
+            practiceHpRef.current = createInitialCellHp([1, 2, 3, 4, 5]);
+            practiceCoreHpRef.current = 60;
+          }
+        } else if (cellIndex < TOTAL_SHELL_CELLS && pHp[cellIndex] > 0) {
+          const lDef = getLayerForCell(cellIndex);
+          pHp[cellIndex] = Math.max(0, pHp[cellIndex] - 1);
+          if (pHp[cellIndex] === 0) {
+            soundEngine.playBreak(lDef.key);
+            sphereRef.current?.triggerBreakEffect(cellIndex, lDef.index);
+          } else {
+            soundEngine.playTap(lDef.key);
+            sphereRef.current?.triggerTapImpact(cellIndex, lDef.index);
+          }
+        }
+        const nextLayer = computeCurrentLayer(pHp, practiceCoreHpRef.current);
+        sphereRef.current?.syncState(
+          pHp,
+          [1, 2, 3, 4, 5],
+          nextLayer,
+          practiceCoreHpRef.current,
+          60,
+          false,
+          []
+        );
+        refreshLayerRemaining(pHp, nextLayer, practiceCoreHpRef.current);
+        triggerHaptic(10, prefs.hapticsEnabled);
+        return;
+      }
+
+      if (curRound.status !== "active") {
+        pushToast(
+          curRound.status === "waiting"
+            ? "Waiting to start"
+            : curRound.status === "paused"
+            ? "Paused"
+            : "Round complete"
+        );
+        return;
+      }
+
+      const now = Date.now();
       localRateTimesRef.current = localRateTimesRef.current.filter((t) => now - t < 1000);
       if (localRateTimesRef.current.length >= MAX_TAPS_PER_SECOND) return;
       localRateTimesRef.current.push(now);
 
-      // Optimistic combo + tap + coin update
+      // Optimistic combo & coin update
       if (now - localLastTapAtRef.current <= COMBO_WINDOW_MS) {
         localComboRef.current += 1;
       } else {
         localComboRef.current = 1;
       }
       localLastTapAtRef.current = now;
-      setCombo(localComboRef.current);
       setMyTaps((t) => {
         const next = t + 1;
         if (next % 5 === 0) setCoins((c) => c + 1);
@@ -726,25 +816,25 @@ export default function Home() {
       const milestone = COMBO_MILESTONES[localComboRef.current];
       if (milestone) {
         setCoins((c) => c + milestone);
-        pushToast(`x${localComboRef.current}! +${milestone} coins`);
+        pushToast(`+${milestone} coins`);
       }
 
-      const surgeMult = curRound.surgeRemainingMs > 0 ? 2 : 1;
-      const useChisel = powerup === "chisel";
-      const useShockwave = powerup === "shockwave";
+      const surgeLive = curRound.surgeRemainingMs > 0;
+      const useChisel = armedTool === "chisel" && chiselCharges > 0;
+      const useShockwave = armedTool === "shockwave" && shockwaveCharges > 0;
 
       if (useChisel) {
         setChiselCharges((c) => Math.max(0, c - 1));
         soundEngine.playUiEvent("chisel_activate");
       } else if (useShockwave) {
         setShockwaveCharges((c) => Math.max(0, c - 1));
+        setArmedTool(null); // one use -> disarm immediately
         soundEngine.playUiEvent("shockwave_hit");
       }
 
       if (cellIndex === CORE_CELL_INDEX && curRound.currentLayer === 5) {
-        const baseDmg = useShockwave ? 6 : useChisel ? CHISEL_DAMAGE : 1;
-        const dmg = baseDmg * surgeMult;
-        const nextCoreHp = Math.max(0, curRound.coreHp - dmg);
+        const step = useShockwave ? 7 : useChisel || surgeLive ? 4 : 1;
+        const nextCoreHp = Math.max(0, curRound.coreHp - step);
         setRound((r) => ({ ...r, coreHp: nextCoreHp }));
         sphereRef.current?.triggerTapImpact(CORE_CELL_INDEX, 5);
         if (!useChisel && !useShockwave) soundEngine.playTap("core");
@@ -752,45 +842,40 @@ export default function Home() {
       } else if (cellIndex < TOTAL_SHELL_CELLS && cellHpRef.current[cellIndex] > 0) {
         const lDef = getLayerForCell(cellIndex);
         let targetCells = [cellIndex];
-        let baseDmg = 1;
+        let instantBreak = surgeLive || useChisel || useShockwave;
+
         if (useShockwave) {
-          targetCells = getNearestCellsInLayer(cellIndex, SHOCKWAVE_RING_COUNT + 1).filter(
+          targetCells = getNearestCellsInLayer(cellIndex, SHOCKWAVE_BREAK_COUNT).filter(
             (c) => cellHpRef.current[c] > 0
           );
-          baseDmg = 2;
           sphereRef.current?.triggerShockwave(cellIndex);
-        } else if (useChisel) {
-          baseDmg = CHISEL_DAMAGE;
         }
 
-        const dmg = baseDmg * surgeMult;
         let anyBroke = false;
         for (const cIdx of targetCells) {
           recentLocalCellsRef.current.set(cIdx, now);
-          const nextHp = Math.max(0, cellHpRef.current[cIdx] - dmg);
+          const nextHp = instantBreak ? 0 : Math.max(0, cellHpRef.current[cIdx] - 1);
           cellHpRef.current[cIdx] = nextHp;
           if (nextHp === 0) {
             anyBroke = true;
-            graffitiRef.current[cIdx] = 0;
+            strokesByCellRef.current.delete(cIdx);
             sphereRef.current?.triggerBreakEffect(cIdx, lDef.index);
           } else {
             sphereRef.current?.triggerTapImpact(cIdx, lDef.index);
           }
         }
+
         if (anyBroke) {
           soundEngine.playBreak(lDef.key);
           triggerHaptic(18, prefs.hapticsEnabled);
-        } else if (!useChisel && !useShockwave) {
+        } else {
           soundEngine.playTap(lDef.key);
           triggerHaptic(8, prefs.hapticsEnabled);
-        } else {
-          triggerHaptic(16, prefs.hapticsEnabled);
         }
 
         const nextLayer = computeCurrentLayer(cellHpRef.current, curRound.coreHp);
         sphereRef.current?.syncState(
           cellHpRef.current,
-          graffitiRef.current,
           curRound.layerMaxHp,
           nextLayer,
           curRound.coreHp,
@@ -808,143 +893,23 @@ export default function Home() {
         useShockwave,
       });
     },
-    [prefs.hapticsEnabled, pushToast, refreshLayerRemaining]
-  );
-
-  // One-tap quick power-up button handler (fires immediately on the front visible tile)
-  const fireQuickPowerUp = useCallback(
-    (kind: "chisel" | "shockwave") => {
-      soundEngine.unlock();
-      if (showOnboarding) {
-        setShowOnboarding(false);
-        markOnboardingSeen();
-      }
-      const curRound = roundRef.current;
-      if (offlinePractice) {
-        pushToast("Reconnect to use power-ups on the shared sphere.");
-        return;
-      }
-      if (curRound.status !== "active") {
-        pushToast("Waiting for an active round.");
-        return;
-      }
-      if (kind === "chisel" && chiselCharges <= 0) return;
-      if (kind === "shockwave" && shockwaveCharges <= 0) return;
-
-      if (mode !== "play") setMode("play");
-      const targetCell = sphereRef.current?.getFrontVisibleCell(curRound.currentLayer);
-      if (targetCell === null || targetCell === undefined) {
-        pushToast("Rotate the sphere to face an intact tile.");
-        return;
-      }
-      executeCellHit(targetCell, kind);
-    },
-    [chiselCharges, executeCellHit, mode, offlinePractice, pushToast, shockwaveCharges, showOnboarding]
-  );
-
-  // Main tap handler on the 3D sphere
-  const handleCellTap = useCallback(
-    async (cellIndex: number) => {
-      soundEngine.unlock();
-      if (showOnboarding) {
-        setShowOnboarding(false);
-        markOnboardingSeen();
-      }
-
-      const curRound = roundRef.current;
-
-      // Offline practice mode (server unreachable > 10s)
-      if (offlinePractice) {
-        const pHp = practiceHpRef.current;
-        const pLayer = computeCurrentLayer(pHp, practiceCoreHpRef.current);
-        if (cellIndex === CORE_CELL_INDEX && pLayer === 5) {
-          practiceCoreHpRef.current = Math.max(0, practiceCoreHpRef.current - 1);
-          soundEngine.playTap("core");
-          sphereRef.current?.triggerTapImpact(CORE_CELL_INDEX, 5);
-          if (practiceCoreHpRef.current === 0) {
-            practiceHpRef.current = createInitialCellHp([1, 2, 3, 4, 5]);
-            practiceCoreHpRef.current = 60;
-            pushToast("Practice core broken. Resetting practice sphere.");
-          }
-        } else if (cellIndex < TOTAL_SHELL_CELLS && pHp[cellIndex] > 0) {
-          const lDef = getLayerForCell(cellIndex);
-          pHp[cellIndex] = Math.max(0, pHp[cellIndex] - 1);
-          if (pHp[cellIndex] === 0) {
-            soundEngine.playBreak(lDef.key);
-            sphereRef.current?.triggerBreakEffect(cellIndex, lDef.index);
-          } else {
-            soundEngine.playTap(lDef.key);
-            sphereRef.current?.triggerTapImpact(cellIndex, lDef.index);
-          }
-        }
-        const nextPracticeLayer = computeCurrentLayer(pHp, practiceCoreHpRef.current);
-        sphereRef.current?.syncState(
-          pHp,
-          practiceGraffitiRef.current,
-          [1, 2, 3, 4, 5],
-          nextPracticeLayer,
-          practiceCoreHpRef.current,
-          60,
-          false,
-          []
-        );
-        refreshLayerRemaining(pHp, nextPracticeLayer, practiceCoreHpRef.current);
-        triggerHaptic(10, prefs.hapticsEnabled);
-        return;
-      }
-
-      if (curRound.status !== "active") {
-        pushToast(
-          curRound.status === "waiting"
-            ? "Waiting for the host to start the round."
-            : curRound.status === "paused"
-            ? "The host paused the round."
-            : "This round is complete."
-        );
-        return;
-      }
-
-      // ---- PAINT MODE: STAMP PLACEMENT ----
-      if (mode === "paint") {
-        if (curRound.currentLayer >= SHELL_LAYERS.length || cellIndex >= TOTAL_SHELL_CELLS) {
-          pushToast("You cannot place a stamp on the Core.");
-          return;
-        }
-        if (paintTool === "stamp") {
-          if (pendingStampStatus === "pending") {
-            pushToast("Waiting for host to review your current stamp.");
-            return;
-          }
-          if (!preparedStamp) {
-            pushToast("Choose a PNG or JPEG image first.");
-            return;
-          }
-          setStampTargetCell(cellIndex);
-          setStampCheckoutMode("choose");
-          return;
-        }
-        // Fallback single tap paint if paintDrag didn't consume
-        handleCellPaint(cellIndex);
-        return;
-      }
-
-      // ---- PLAY MODE (NORMAL TAP) ----
-      executeCellHit(cellIndex, "none");
-    },
     [
-      executeCellHit,
-      handleCellPaint,
-      mode,
+      armedTool,
+      chiselCharges,
       offlinePractice,
-      paintTool,
-      pendingStampStatus,
       prefs.hapticsEnabled,
-      preparedStamp,
       pushToast,
       refreshLayerRemaining,
-      showOnboarding,
+      shockwaveCharges,
     ]
   );
+
+  const toggleArmTool = (tool: "chisel" | "shockwave") => {
+    soundEngine.unlock();
+    soundEngine.playUiEvent("ui_tick");
+    if (mode !== "play") setMode("play");
+    setArmedTool((prev) => (prev === tool ? null : tool));
+  };
 
   const currentLayerDef =
     round.currentLayer < SHELL_LAYERS.length
@@ -962,70 +927,71 @@ export default function Home() {
 
   const hasQuickPowerups = chiselCharges > 0 || shockwaveCharges > 0;
   const anyModalOpen = toolsOpen || profileOpen || settingsOpen || stampTargetCell !== null;
+  const interactionMode: "play" | "draw" | "stamp" =
+    mode === "play" ? "play" : drawTool === "stamp" ? "stamp" : "draw";
+  const surgeSecs = Math.ceil(round.surgeRemainingMs / 1000);
 
   return (
-    <div className="relative w-full h-[100dvh] overflow-hidden select-none bg-[#060910]">
-      {/* Full-bleed 3D Sphere with layer-shifting radial background & drifting dust */}
-      <div className="absolute inset-0">
-        <SphereCanvas
-          ref={sphereRef}
-          onCellTap={handleCellTap}
-          onCellPaint={handleCellPaint}
-          paintDragEnabled={mode === "paint" && paintTool === "brush" && !anyModalOpen}
-          interactive={!anyModalOpen}
-          liteMode={prefs.liteMode}
-          reducedMotion={prefs.reducedMotion}
-          surgeActive={round.surgeRemainingMs > 0}
-          finalStretch={round.currentLayer === 5}
-          onAutoLiteMode={() => {
-            updatePrefs({ liteMode: true });
-            pushToast("Switched to Lite mode for smoother tapping.");
-          }}
-        />
-      </div>
+    <div className="flex flex-col w-full h-[100dvh] overflow-hidden select-none bg-[#060910]">
+      {/* TOP BAR: Single compact row, reserved height, NEVER overlaps sphere */}
+      <header className="shrink-0 z-20 w-full max-w-xl mx-auto px-3 pt-2.5 pb-1.5">
+        <div className="flex items-center justify-between gap-2">
+          {/* 1. Player name pill */}
+          <button
+            type="button"
+            onClick={() => setProfileOpen(true)}
+            className="min-h-[40px] px-2.5 rounded-full strata-glass flex items-center gap-1.5 text-xs text-slate-200 hover:bg-white/10 transition max-w-[118px] shrink-0"
+          >
+            <User className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+            <span className="truncate font-medium">{nickname}</span>
+          </button>
 
-      {/* Top HUD */}
-      <header className="pointer-events-none fixed top-0 inset-x-0 z-20 px-4 pt-3 pb-2 max-w-xl mx-auto">
-        <div className="flex items-center justify-between gap-2 pointer-events-auto">
-          <div className="flex items-center gap-2 min-w-0">
-            <button
-              type="button"
-              onClick={() => setProfileOpen(true)}
-              className="min-h-[44px] px-3 rounded-full strata-glass flex items-center gap-2 text-xs text-slate-200 hover:bg-white/10 transition max-w-[160px]"
-            >
-              <User className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-              <span className="truncate font-medium">{nickname}</span>
-            </button>
-
-            {reconnecting && (
-              <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-500/15 border border-amber-400/30 px-2.5 py-1 text-[11px] text-amber-200">
-                <span className="w-2 h-2 rounded-full bg-amber-400 animate-pulse" />
-                Reconnecting
+          {/* 2. Layer name with tiles-left bar */}
+          <div className="flex-1 min-w-0 max-w-[175px] flex flex-col justify-center px-1">
+            <div className="flex items-center justify-between gap-1.5 text-[11px] leading-none mb-1.5">
+              <span className="flex items-center gap-1.5 font-medium text-white truncate">
+                <span
+                  className="w-2 h-2 rounded-full shrink-0"
+                  style={{ backgroundColor: currentLayerDef.accentHex }}
+                />
+                {round.currentLayer === 6 ? "Core" : currentLayerDef.name}
               </span>
-            )}
-            {!reconnecting && weakSignal && (
-              <span className="inline-flex items-center gap-1 rounded-full bg-slate-800/80 border border-white/15 px-2.5 py-1 text-[11px] text-slate-300">
-                Weak signal
-              </span>
-            )}
+              <span className="text-slate-400 tabular-nums shrink-0">{layerRemaining}</span>
+            </div>
+            <div className="h-1.5 w-full rounded-full bg-white/10 overflow-hidden">
+              <div
+                className="h-full rounded-full transition-all duration-300"
+                style={{
+                  width: `${progressPct}%`,
+                  backgroundColor: currentLayerDef.accentHex,
+                }}
+              />
+            </div>
           </div>
 
-          <div className="flex items-center gap-1.5">
+          {/* 3. Coins + 4. Sound toggle */}
+          <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
-              onClick={() => setToolsOpen(true)}
-              className="min-h-[44px] px-3 rounded-full strata-glass flex items-center gap-1.5 text-sm font-medium text-amber-300 tabular-nums hover:bg-white/10 transition"
-              aria-label="Coins and Tools"
+              onClick={() => {
+                soundEngine.unlock();
+                setToolsOpen(true);
+              }}
+              aria-label="Coins"
+              className="min-h-[40px] px-2.5 rounded-full strata-glass flex items-center gap-1 text-xs font-medium text-amber-300 tabular-nums hover:bg-white/10 transition"
             >
-              <Coins className="w-4 h-4" />
+              <Coins className="w-3.5 h-3.5" />
               {coins}
             </button>
 
             <button
               type="button"
-              onClick={() => updatePrefs({ soundEnabled: !prefs.soundEnabled })}
-              aria-label={prefs.soundEnabled ? "Mute sound" : "Enable sound"}
-              className="min-w-[44px] min-h-[44px] rounded-full strata-glass flex items-center justify-center text-slate-300 hover:text-white transition"
+              onClick={() => {
+                soundEngine.unlock();
+                updatePrefs({ soundEnabled: !prefs.soundEnabled });
+              }}
+              aria-label={prefs.soundEnabled ? "Mute" : "Sound"}
+              className="min-w-[40px] min-h-[40px] rounded-full strata-glass flex items-center justify-center text-slate-300 hover:text-white transition"
             >
               {prefs.soundEnabled ? (
                 <Volume2 className="w-4 h-4" />
@@ -1033,148 +999,111 @@ export default function Home() {
                 <VolumeX className="w-4 h-4 text-slate-500" />
               )}
             </button>
-
-            <button
-              type="button"
-              onClick={() => setSettingsOpen(true)}
-              aria-label="Settings"
-              className="min-w-[44px] min-h-[44px] rounded-full strata-glass flex items-center justify-center text-slate-300 hover:text-white transition"
-            >
-              <Settings className="w-4 h-4" />
-            </button>
           </div>
-        </div>
-
-        {/* Brand wordmark + subtitle */}
-        <div className="mt-2 px-1 flex items-baseline justify-between gap-2">
-          <div className="flex items-baseline gap-2 min-w-0">
-            <h1 className="text-sm font-medium tracking-[0.22em] uppercase text-white">
-              Shar
-            </h1>
-            <p className="text-[11px] text-slate-400 truncate">
-              Shar means sphere in Russian.
-            </p>
-          </div>
-          {prefs.liteMode && <span className="text-[11px] text-slate-500">Lite</span>}
-        </div>
-
-        {/* Slim layer progress bar & metadata */}
-        <div className="mt-1.5 px-1">
-          <div className="flex items-baseline justify-between text-xs mb-1">
-            <div className="flex items-center gap-2">
-              <span
-                className="w-2 h-2 rounded-full"
-                style={{ backgroundColor: currentLayerDef.accentHex }}
-              />
-              <span className="font-medium tracking-wide text-slate-100">
-                {round.currentLayer === 6 ? "Core broken" : currentLayerDef.name}
-              </span>
-              {round.currentLayer < 6 && (
-                <span className="text-slate-400 tabular-nums">
-                  {layerRemaining} {round.currentLayer === 5 ? "HP left" : "tiles left"}
-                </span>
-              )}
-            </div>
-            <div className="flex items-center gap-3 text-slate-400 tabular-nums">
-              {combo >= 2 && (
-                <span className="text-amber-300 font-medium flex items-center gap-0.5">
-                  <Flame className="w-3.5 h-3.5" />x{combo}
-                </span>
-              )}
-              <span>{myTaps.toLocaleString()} taps</span>
-            </div>
-          </div>
-
-          <div className="h-1.5 w-full rounded-full bg-white/10 overflow-hidden">
-            <div
-              className="h-full rounded-full transition-all duration-300"
-              style={{
-                width: `${progressPct}%`,
-                backgroundColor: currentLayerDef.accentHex,
-              }}
-            />
-          </div>
-
-          <div className="mt-1 flex items-center justify-between text-[11px] text-slate-400">
-            <span className="truncate max-w-[85%]">Prize: {round.prizeText}</span>
-          </div>
-        </div>
-
-        {/* Active banners: Offline Practice / Crowd Surge */}
-        <div className="mt-1.5 flex flex-wrap items-center justify-center gap-1.5">
-          {offlinePractice && (
-            <div className="rounded-full bg-slate-900/90 border border-amber-400/35 px-3 py-1 text-xs text-amber-200 flex items-center gap-1.5">
-              <WifiOff className="w-3.5 h-3.5" />
-              Offline practice, not the shared sphere
-            </div>
-          )}
-
-          {round.surgeRemainingMs > 0 && (
-            <div className="rounded-full bg-amber-400/20 border border-amber-300/40 px-3 py-1 text-xs text-amber-200 font-medium flex items-center gap-1.5 animate-gentle-pulse">
-              <Zap className="w-3.5 h-3.5" />
-              Crowd Surge by {round.surgeByNickname || "a player"} (2x damage)
-            </div>
-          )}
         </div>
       </header>
 
-      {/* First-time Onboarding Line (fades after first tap) */}
-      <div
-        className={`pointer-events-none fixed inset-x-0 bottom-40 z-20 flex justify-center px-6 transition-opacity duration-700 ${
-          showOnboarding && round.status === "active" ? "opacity-100" : "opacity-0"
-        }`}
-      >
-        <p className="rounded-full strata-glass px-4 py-2 text-xs sm:text-sm font-light text-slate-200 tracking-wide text-center">
-          Tap to break it. Drag to turn, pinch to zoom, double-tap outside to reset.
-        </p>
-      </div>
+      {/* FREE SPACE: Sphere fits into exact remaining area between top bar and bottom bar */}
+      <main className="relative flex-1 min-h-0 w-full overflow-hidden">
+        <SphereCanvas
+          ref={sphereRef}
+          interactionMode={interactionMode}
+          rotateLock={rotateLock}
+          armedTool={armedTool}
+          drawColorIdx={selectedColor}
+          drawBrushSize={brushSize}
+          myDeviceId={deviceId}
+          getRemainingInk={() => inkTankRef.current}
+          onInkConsume={handleInkConsume}
+          onDrawActiveChange={handleDrawActiveChange}
+          onStrokeComplete={handleStrokeComplete}
+          onEraseStroke={handleEraseStroke}
+          onCellTap={handleCellTap}
+          onStampTilePick={handleStampTilePick}
+          interactive={!anyModalOpen}
+          reducedMotion={prefs.reducedMotion}
+          surgeActive={round.surgeRemainingMs > 0}
+          finalStretch={round.currentLayer === 5}
+        />
 
-      {/* Floating Toast */}
-      {toastText && (
-        <div className="pointer-events-none fixed top-36 inset-x-0 z-30 flex justify-center px-4">
-          <div className="rounded-full bg-white text-slate-950 px-4 py-2 text-xs font-medium shadow-lg">
-            {toastText}
+        {/* Minimal transient pills only when active */}
+        {(reconnecting || offlinePractice || round.surgeRemainingMs > 0) && (
+          <div className="pointer-events-none absolute top-2 inset-x-0 z-10 flex flex-wrap items-center justify-center gap-1.5 px-3">
+            {offlinePractice ? (
+              <div className="rounded-full bg-slate-900/90 border border-amber-400/35 px-3 py-1 text-xs text-amber-200 flex items-center gap-1.5">
+                <WifiOff className="w-3.5 h-3.5" />
+                Offline
+              </div>
+            ) : reconnecting ? (
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-500/15 border border-amber-400/30 px-2.5 py-1 text-[11px] text-amber-200">
+                <span className="w-2 h-2 rounded-full bg-amber-400 animate-pulse" />
+                Reconnecting
+              </span>
+            ) : null}
+
+            {round.surgeRemainingMs > 0 && (
+              <div className="rounded-full bg-amber-400/20 border border-amber-300/40 px-3 py-1 text-xs text-amber-200 font-medium flex items-center gap-1.5 tabular-nums">
+                <Zap className="w-3.5 h-3.5" />
+                Surge · {surgeSecs}s
+              </div>
+            )}
           </div>
-        </div>
-      )}
+        )}
 
-      {/* Bottom Controls */}
-      <footer className="pointer-events-none fixed bottom-0 inset-x-0 z-20 px-4 pb-3 pt-2 max-w-xl mx-auto flex flex-col gap-2">
-        {mode === "paint" && (
+        {/* Floating Toast */}
+        {toastText && (
+          <div className="pointer-events-none absolute top-3 inset-x-0 z-20 flex justify-center px-4">
+            <div className="rounded-full bg-white text-slate-950 px-3.5 py-1.5 text-xs font-medium shadow-lg">
+              {toastText}
+            </div>
+          </div>
+        )}
+      </main>
+
+      {/* BOTTOM BAR: Reserved height, NEVER overlaps sphere */}
+      <footer className="shrink-0 z-20 w-full max-w-xl mx-auto px-3 pt-1.5 pb-2.5 flex flex-col gap-2">
+        {mode === "draw" && (
           <GraffitiDrawer
-            tool={paintTool}
-            onToolChange={setPaintTool}
+            tool={drawTool}
+            onToolChange={setDrawTool}
             selectedColor={selectedColor}
             onSelectColor={setSelectedColor}
-            paintTank={paintTank}
-            paintNextRefillInMs={paintNextRefillInMs}
+            brushSize={brushSize}
+            onBrushSizeChange={setBrushSize}
+            rotateLock={rotateLock}
+            onToggleRotateLock={() => setRotateLock((v) => !v)}
+            inkTank={inkTank}
             coins={coins}
             refillBusy={refillBusy}
-            onRefillPaint={() => void handleRefillPaint()}
+            onRefillInk={() => void handleRefillInk()}
             preparedStamp={preparedStamp}
             onStampPrepared={setPreparedStamp}
-            pendingStampStatus={pendingStampStatus}
-            showFirstHint={showPaintHint}
-            onDismissHint={() => {
-              setShowPaintHint(false);
-              markPaintHintSeen();
-            }}
             onToast={pushToast}
           />
         )}
 
-        {/* Quick one-tap owned power-up buttons directly above Play / Paint bar */}
+        {/* Targeted owned power-up arm/disarm buttons */}
         {hasQuickPowerups && (
-          <div className="pointer-events-auto flex items-center justify-center gap-2">
+          <div className="flex items-center justify-center gap-2">
             {chiselCharges > 0 && (
               <button
                 type="button"
-                onClick={() => fireQuickPowerUp("chisel")}
-                className="min-h-[48px] px-4 rounded-full bg-sky-400/20 hover:bg-sky-400/30 active:scale-95 border border-sky-300/40 text-sky-100 text-xs font-medium flex items-center gap-1.5 shadow-lg backdrop-blur-md transition tabular-nums"
+                onClick={() => toggleArmTool("chisel")}
+                className={`min-h-[42px] px-4 rounded-full text-xs font-medium flex items-center gap-1.5 shadow-lg backdrop-blur-md transition tabular-nums border ${
+                  armedTool === "chisel"
+                    ? "bg-sky-400 text-slate-950 border-sky-200 ring-2 ring-sky-300/70 shadow-sky-400/35"
+                    : "bg-sky-400/15 hover:bg-sky-400/25 border-sky-300/40 text-sky-100"
+                }`}
               >
-                <Hammer className="w-3.5 h-3.5 text-sky-300" />
+                <Hammer className="w-3.5 h-3.5" />
                 <span>Chisel</span>
-                <span className="rounded-full bg-sky-300 text-slate-950 px-1.5 py-0.5 text-[10px] font-semibold">
+                <span
+                  className={`rounded-full px-1.5 py-0.5 text-[10px] font-semibold ${
+                    armedTool === "chisel"
+                      ? "bg-slate-950 text-sky-300"
+                      : "bg-sky-300 text-slate-950"
+                  }`}
+                >
                   {chiselCharges}
                 </span>
               </button>
@@ -1182,12 +1111,22 @@ export default function Home() {
             {shockwaveCharges > 0 && (
               <button
                 type="button"
-                onClick={() => fireQuickPowerUp("shockwave")}
-                className="min-h-[48px] px-4 rounded-full bg-violet-400/20 hover:bg-violet-400/30 active:scale-95 border border-violet-300/40 text-violet-100 text-xs font-medium flex items-center gap-1.5 shadow-lg backdrop-blur-md transition tabular-nums"
+                onClick={() => toggleArmTool("shockwave")}
+                className={`min-h-[42px] px-4 rounded-full text-xs font-medium flex items-center gap-1.5 shadow-lg backdrop-blur-md transition tabular-nums border ${
+                  armedTool === "shockwave"
+                    ? "bg-amber-400 text-slate-950 border-amber-200 ring-2 ring-amber-300/70 shadow-amber-400/35"
+                    : "bg-amber-400/15 hover:bg-amber-400/25 border-amber-300/40 text-amber-100"
+                }`}
               >
-                <Waves className="w-3.5 h-3.5 text-violet-300" />
+                <Waves className="w-3.5 h-3.5" />
                 <span>Shockwave</span>
-                <span className="rounded-full bg-violet-300 text-slate-950 px-1.5 py-0.5 text-[10px] font-semibold">
+                <span
+                  className={`rounded-full px-1.5 py-0.5 text-[10px] font-semibold ${
+                    armedTool === "shockwave"
+                      ? "bg-slate-950 text-amber-300"
+                      : "bg-amber-300 text-slate-950"
+                  }`}
+                >
                   {shockwaveCharges}
                 </span>
               </button>
@@ -1195,13 +1134,13 @@ export default function Home() {
           </div>
         )}
 
-        <div className="pointer-events-auto flex items-center justify-between gap-2.5">
-          {/* Play / Paint Toggle */}
+        <div className="flex items-center justify-between gap-2">
+          {/* Play / Draw Toggle */}
           <div className="flex items-center rounded-2xl strata-glass p-1">
             <button
               type="button"
               onClick={() => setMode("play")}
-              className={`min-h-[48px] px-4 rounded-xl text-xs font-medium flex items-center gap-1.5 transition ${
+              className={`min-h-[44px] px-4 rounded-xl text-xs font-medium flex items-center gap-1.5 transition ${
                 mode === "play"
                   ? "bg-white text-slate-950 shadow-sm"
                   : "text-slate-300 hover:text-white"
@@ -1212,15 +1151,15 @@ export default function Home() {
             </button>
             <button
               type="button"
-              onClick={() => setMode("paint")}
-              className={`min-h-[48px] px-4 rounded-xl text-xs font-medium flex items-center gap-1.5 transition ${
-                mode === "paint"
+              onClick={() => setMode("draw")}
+              className={`min-h-[44px] px-4 rounded-xl text-xs font-medium flex items-center gap-1.5 transition ${
+                mode === "draw"
                   ? "bg-white text-slate-950 shadow-sm"
                   : "text-slate-300 hover:text-white"
               }`}
             >
               <Paintbrush className="w-4 h-4" />
-              Paint
+              Draw
             </button>
           </div>
 
@@ -1231,134 +1170,60 @@ export default function Home() {
               soundEngine.unlock();
               setToolsOpen(true);
             }}
-            className="flex-1 min-h-[56px] rounded-2xl strata-glass border-amber-400/25 hover:bg-white/10 px-4 flex items-center justify-center gap-2 text-sm font-medium text-white transition"
+            className="flex-1 min-h-[52px] rounded-2xl strata-glass border-amber-400/25 hover:bg-white/10 px-4 flex items-center justify-center gap-2 text-sm font-medium text-white transition"
           >
             <Wrench className="w-4 h-4 text-amber-300" />
             Tools
           </button>
         </div>
-
-        <div className="pointer-events-auto flex items-center justify-between gap-3 px-1 text-[11px] text-slate-500">
-          <span className="truncate">Sound effects made with Mirelo</span>
-          <div className="flex items-center gap-3 shrink-0">
-            <Link href="/about" className="hover:text-slate-300 underline underline-offset-2">
-              About & charity
-            </Link>
-            <Link href="/host" className="hover:text-slate-300 underline underline-offset-2">
-              Host
-            </Link>
-          </div>
-        </div>
       </footer>
 
-      {/* Single-tile Stamp Payment / Demo Checkout Modal */}
+      {/* Instant Single-Tile Stamp Modal */}
       {stampTargetCell !== null && preparedStamp && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs">
-          <div className="w-full max-w-sm rounded-3xl strata-glass border border-white/15 p-5 shadow-2xl">
-            {stampCheckoutMode === "choose" ? (
-              <>
-                <div className="flex items-center gap-3.5">
-                  <div
-                    className="w-16 h-16 bg-white/10 p-0.5 shrink-0 flex items-center justify-center"
-                    style={HEX_CLIP_STYLE}
-                  >
-                    <img
-                      src={preparedStamp.previewDataUrl}
-                      alt="Stamp preview"
-                      className="w-full h-full object-cover"
-                      style={HEX_CLIP_STYLE}
-                    />
-                  </div>
-                  <div className="min-w-0">
-                    <h3 className="text-base font-medium text-white">Place tile stamp</h3>
-                    <p className="text-xs text-slate-400 mt-0.5">
-                      Covers 1 tile on {currentLayerDef.name} at full detail until broken.
-                    </p>
-                  </div>
-                </div>
+          <div className="w-full max-w-xs rounded-3xl strata-glass border border-white/15 p-5 shadow-2xl">
+            <div className="flex items-center gap-3.5 mb-4">
+              <div
+                className="w-14 h-14 bg-white/10 p-0.5 shrink-0 flex items-center justify-center"
+                style={HEX_CLIP_STYLE}
+              >
+                <img
+                  src={preparedStamp.previewDataUrl}
+                  alt="Stamp preview"
+                  className="w-full h-full object-cover"
+                  style={HEX_CLIP_STYLE}
+                />
+              </div>
+              <h3 className="text-base font-medium text-white">Place stamp</h3>
+            </div>
 
-                <div className="mt-4 rounded-2xl bg-white/5 border border-white/10 p-3 text-xs text-slate-300 space-y-1">
-                  <p>
-                    Sent to the host approval queue before appearing live for everyone.
-                  </p>
-                  <p className="text-slate-400">
-                    Coin stamps are refunded if rejected and add {formatGbp(COIN_SPONSOR_MATCH_PENCE)} ({SPONSOR_MATCH_LABEL}).
-                  </p>
-                  <p className="text-emerald-300/90">
-                    Paid demo option ({formatGbp(STAMP_PRICE_PENCE)}) gives {STAMP_CHARITY_PERCENT}% ({formatGbp(STAMP_CHARITY_PENCE)}) to charity.
-                  </p>
-                </div>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                disabled={stampBusy || coins < STAMP_COIN_COST}
+                onClick={() => void submitSingleTileStamp("coins")}
+                className="min-h-[46px] rounded-xl bg-white/10 hover:bg-white/15 text-white text-sm font-medium disabled:opacity-40 flex items-center justify-center gap-1.5 tabular-nums"
+              >
+                <Coins className="w-4 h-4 text-amber-300" />
+                {STAMP_COIN_COST}
+              </button>
+              <button
+                type="button"
+                disabled={stampBusy}
+                onClick={() => void submitSingleTileStamp("demo_paid")}
+                className="min-h-[46px] rounded-xl bg-amber-400/20 hover:bg-amber-400/30 border border-amber-400/35 text-amber-200 text-sm font-medium flex items-center justify-center tabular-nums"
+              >
+                {formatGbp(STAMP_PRICE_PENCE)}
+              </button>
+            </div>
 
-                <div className="mt-4 grid grid-cols-2 gap-2.5">
-                  <button
-                    type="button"
-                    disabled={stampBusy || coins < STAMP_COIN_COST}
-                    onClick={() => void submitSingleTileStamp("coins")}
-                    className="min-h-[48px] rounded-xl bg-white/10 hover:bg-white/15 text-white text-xs font-medium disabled:opacity-40 flex items-center justify-center gap-1.5"
-                  >
-                    <Coins className="w-3.5 h-3.5 text-amber-300" />
-                    {coins >= STAMP_COIN_COST
-                      ? `${STAMP_COIN_COST} coins`
-                      : `Need ${STAMP_COIN_COST} coins`}
-                  </button>
-                  <button
-                    type="button"
-                    disabled={stampBusy}
-                    onClick={() => setStampCheckoutMode("demo_confirm")}
-                    className="min-h-[48px] rounded-xl bg-amber-400/20 hover:bg-amber-400/30 border border-amber-400/35 text-amber-200 text-xs font-medium flex items-center justify-center gap-1.5"
-                  >
-                    <Zap className="w-3.5 h-3.5" />
-                    {formatGbp(STAMP_PRICE_PENCE)} (demo)
-                  </button>
-                </div>
-
-                <button
-                  type="button"
-                  onClick={() => setStampTargetCell(null)}
-                  className="mt-2.5 w-full min-h-[44px] rounded-xl bg-white/5 hover:bg-white/10 text-xs text-slate-300"
-                >
-                  Cancel
-                </button>
-              </>
-            ) : (
-              <>
-                <div className="inline-flex items-center gap-1.5 rounded-full bg-amber-500/15 border border-amber-400/30 px-3 py-1 text-xs font-medium text-amber-300 mb-3">
-                  Demo mode: no real payment is taken
-                </div>
-                <h3 className="text-lg font-medium text-white">Tile Stamp (1 tile)</h3>
-                <p className="text-xs text-slate-400 mt-1">
-                  Cropped to the hexagon tile shape and shown at full detail after host approval.
-                </p>
-
-                <div className="mt-4 rounded-2xl bg-white/5 border border-white/10 p-3.5 space-y-1.5 text-sm">
-                  <p className="text-slate-100 font-medium">
-                    {formatGbp(STAMP_PRICE_PENCE)}: {formatGbp(STAMP_CHARITY_PENCE)} goes to charity ({STAMP_CHARITY_PERCENT}%)
-                  </p>
-                  <p className="text-xs text-slate-400">Beneficiary: {round.charityName}</p>
-                  <p className="text-[11px] text-slate-400">
-                    If the host rejects a paid demo stamp, it shows "Not approved".
-                  </p>
-                </div>
-
-                <div className="mt-5 grid grid-cols-2 gap-2.5">
-                  <button
-                    type="button"
-                    onClick={() => setStampCheckoutMode("choose")}
-                    className="min-h-[48px] rounded-xl bg-white/10 hover:bg-white/15 text-sm text-slate-200"
-                  >
-                    Back
-                  </button>
-                  <button
-                    type="button"
-                    disabled={stampBusy}
-                    onClick={() => void submitSingleTileStamp("demo_paid")}
-                    className="min-h-[48px] rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-sm font-semibold disabled:opacity-50"
-                  >
-                    {stampBusy ? "Placing..." : "Pay (demo)"}
-                  </button>
-                </div>
-              </>
-            )}
+            <button
+              type="button"
+              onClick={() => setStampTargetCell(null)}
+              className="mt-2.5 w-full min-h-[40px] rounded-xl bg-white/5 hover:bg-white/10 text-xs text-slate-300"
+            >
+              Cancel
+            </button>
           </div>
         </div>
       )}
@@ -1394,6 +1259,10 @@ export default function Home() {
         onNicknameUpdated={(nick) => {
           setNickname(nick);
           setStoredNickname(nick);
+        }}
+        onOpenSettings={() => {
+          setProfileOpen(false);
+          setSettingsOpen(true);
         }}
         onToast={pushToast}
       />

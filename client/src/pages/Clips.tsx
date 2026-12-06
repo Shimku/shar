@@ -3,9 +3,9 @@ import { EyeOff, Pause, Play } from "lucide-react";
 import {
   SHELL_LAYERS,
   TOTAL_SHELL_CELLS,
-  createEmptyGraffiti,
   createInitialCellHp,
   getNearestCellsInLayer,
+  type DrawStrokeItem,
 } from "@shared/strata";
 import { SphereCanvas, type SphereCanvasHandle } from "@/strata/SphereCanvas";
 
@@ -16,7 +16,7 @@ type ClipMode =
   | "metal"
   | "crystal"
   | "core_reveal"
-  | "graffiti_glass";
+  | "draw_glass";
 
 const CLIP_OPTIONS: { id: ClipMode; label: string; durationSec: number }[] = [
   { id: "glass", label: "Glass", durationSec: 3 },
@@ -25,7 +25,7 @@ const CLIP_OPTIONS: { id: ClipMode; label: string; durationSec: number }[] = [
   { id: "metal", label: "Metal", durationSec: 3 },
   { id: "crystal", label: "Crystal", durationSec: 3 },
   { id: "core_reveal", label: "Core reveal", durationSec: 5 },
-  { id: "graffiti_glass", label: "Graffiti on Glass", durationSec: 3 },
+  { id: "draw_glass", label: "Draw on Glass", durationSec: 3 },
 ];
 
 export default function Clips() {
@@ -34,7 +34,6 @@ export default function Clips() {
   const [playing, setPlaying] = useState(true);
   const [hiddenUi, setHiddenUi] = useState(false);
 
-  // Restore controls with Escape key
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape" && hiddenUi) setHiddenUi(false);
@@ -43,7 +42,6 @@ export default function Clips() {
     return () => window.removeEventListener("keydown", onKey);
   }, [hiddenUi]);
 
-  // Run looping scripted clip animation (silent, for screen-recording into Mirelo)
   useEffect(() => {
     if (!playing) return;
     let cancelled = false;
@@ -61,76 +59,75 @@ export default function Clips() {
       const baseMax = [2, 2, 3, 4, 5];
 
       if (selected === "core_reveal") {
-        // Empty all 5 shell layers so only the pulsing Core is visible
         const hp = new Uint8Array(TOTAL_SHELL_CELLS);
-        const graf = createEmptyGraffiti();
-        sphereRef.current?.syncState(hp, graf, baseMax, 5, 60, 60, false);
+        sphereRef.current?.syncDrawStrokes(new Map(), "all");
+        sphereRef.current?.syncState(hp, baseMax, 5, 60, 60, false);
         schedule(350, () => {
-          sphereRef.current?.syncState(hp, graf, baseMax, 5, 25, 60, false);
+          sphereRef.current?.syncState(hp, baseMax, 5, 25, 60, false);
         });
         schedule(850, () => {
           sphereRef.current?.triggerCoreReveal();
-          sphereRef.current?.syncState(hp, graf, baseMax, 5, 0, 60, false);
+          sphereRef.current?.syncState(hp, baseMax, 5, 0, 60, false);
         });
         schedule(5400, runCycle);
         return;
       }
 
-      if (selected === "graffiti_glass") {
+      if (selected === "draw_glass") {
         const hp = createInitialCellHp(baseMax);
-        const graf = createEmptyGraffiti();
-        sphereRef.current?.syncState(hp, graf, baseMax, 0, 60, 60, false);
+        const strokesMap = new Map<number, DrawStrokeItem[]>();
+        sphereRef.current?.syncDrawStrokes(strokesMap, "all");
+        sphereRef.current?.syncState(hp, baseMax, 0, 60, 60, false);
 
-        const cluster = getNearestCellsInLayer(72, 12);
-        const strokeOrder = cluster.slice(0, 10);
-        strokeOrder.forEach((cellIdx, i) => {
-          schedule(350 + i * 180, () => {
-            graf[cellIdx] = i < 5 ? 6 : 9; // Electric Cyan into Magenta
-            sphereRef.current?.syncState(hp, graf, baseMax, 0, 60, 60, false);
-            sphereRef.current?.triggerTapImpact(cellIdx, 0);
+        const cluster = getNearestCellsInLayer(72, 10);
+        cluster.forEach((cellIdx, i) => {
+          schedule(300 + i * 180, () => {
+            const stroke: DrawStrokeItem = {
+              id: i + 1,
+              cellIndex: cellIdx,
+              deviceId: "clip",
+              colorIndex: i < 5 ? 6 : 9,
+              brushSize: 2,
+              points: [24, 30, 56, 62, 98, 92],
+            };
+            strokesMap.set(cellIdx, [stroke]);
+            sphereRef.current?.syncDrawStrokes(strokesMap, new Set([cellIdx]));
           });
         });
 
-        schedule(4000, runCycle); // 3s clip + 1s gap
+        schedule(4000, runCycle);
         return;
       }
 
-      // Material shatter clip (3s action + 1s gap)
       const layerIdx = SHELL_LAYERS.findIndex((l) => l.key === selected);
       const layer = SHELL_LAYERS[Math.max(0, layerIdx)];
       const hp = createInitialCellHp(baseMax);
-      const graf = createEmptyGraffiti();
-      // Clear outer layers above selected material so close-up shows this material directly
       for (let l = 0; l < layer.index; l++) {
         const outer = SHELL_LAYERS[l];
         hp.fill(0, outer.startIndex, outer.startIndex + outer.cellCount);
       }
 
-      sphereRef.current?.syncState(hp, graf, baseMax, layer.index, 60, 60, false);
+      sphereRef.current?.syncDrawStrokes(new Map(), "all");
+      sphereRef.current?.syncState(hp, baseMax, layer.index, 60, 60, false);
 
-      // Pick a tight front-facing patch of tiles to crack and shatter over ~2.8s
       const centreIdx = layer.startIndex + Math.floor(layer.cellCount * 0.48);
       const patch = getNearestCellsInLayer(centreIdx, 14);
       const maxHp = baseMax[layer.index];
 
-      // Progressive hits then dramatic breaks
       patch.slice(0, 9).forEach((cellIdx, i) => {
         const hitStart = 250 + i * 240;
-        // First crack
         schedule(hitStart, () => {
           hp[cellIdx] = Math.max(1, Math.floor(maxHp * 0.5));
           sphereRef.current?.triggerTapImpact(cellIdx, layer.index);
-          sphereRef.current?.syncState(hp, graf, baseMax, layer.index, 60, 60, false);
+          sphereRef.current?.syncState(hp, baseMax, layer.index, 60, 60, false);
         });
-        // Break shatter
         schedule(hitStart + 180, () => {
           hp[cellIdx] = 0;
           sphereRef.current?.triggerBreakEffect(cellIdx, layer.index);
-          sphereRef.current?.syncState(hp, graf, baseMax, layer.index, 60, 60, false);
+          sphereRef.current?.syncState(hp, baseMax, layer.index, 60, 60, false);
         });
       });
 
-      // Loop after 3s action + 1s clean gap
       schedule(4000, runCycle);
     };
 
@@ -151,7 +148,6 @@ export default function Clips() {
         hiddenUi ? "cursor-none" : ""
       }`}
     >
-      {/* Close-up zoomed 3D sphere */}
       <div className="absolute inset-0 scale-[1.28]">
         <SphereCanvas
           ref={sphereRef}
@@ -161,7 +157,6 @@ export default function Clips() {
         />
       </div>
 
-      {/* Minimal Recording Controls */}
       {!hiddenUi && (
         <div className="fixed bottom-6 inset-x-0 z-30 flex justify-center px-4">
           <div className="rounded-2xl bg-zinc-950/90 border border-white/15 px-3 py-2.5 flex flex-wrap items-center justify-center gap-2 shadow-2xl">
@@ -207,7 +202,7 @@ export default function Clips() {
               className="min-h-[44px] px-3.5 rounded-xl bg-white/10 hover:bg-white/15 text-xs text-white flex items-center gap-1.5"
             >
               <EyeOff className="w-4 h-4" />
-              Hide controls
+              Hide
             </button>
           </div>
         </div>

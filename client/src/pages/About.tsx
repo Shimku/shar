@@ -38,11 +38,11 @@ function formatItemLabel(id: string): string {
     case "shockwave":
       return "Shockwave";
     case "surge":
-      return "Crowd Surge";
+      return "Surge";
     case "stamp":
-      return "Tile Stamp";
+      return "Stamp";
     case "paint_refill":
-      return "Paint Refill";
+      return "Ink Refill";
     default:
       return id;
   }
@@ -90,9 +90,8 @@ export default function About() {
           <h1 className="text-3xl font-light tracking-tight text-white">
             Break it together. Reach the core.
           </h1>
-          <p className="text-xs text-slate-400 mt-1">Shar means sphere in Russian.</p>
           <p className="text-sm text-slate-400 mt-3 leading-relaxed">
-            Shar is a shared live-room game. Everyone who opens the link taps the exact same 3D sphere until the five outer shells fall away and one final tap breaks the glowing Core.
+            Shar is a shared live-room game. Everyone who opens the link taps the same 3D sphere until the five outer shells fall away and one final tap breaks the glowing Core.
           </p>
         </div>
 
@@ -101,10 +100,10 @@ export default function About() {
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div>
               <p className="text-xs uppercase tracking-widest text-emerald-300 font-medium">
-                Given so far (demo total)
+                {formatGbpSymbol(ledger?.charityTotalPence ?? 0)} to charity
               </p>
               <p className="text-sm text-slate-300 mt-1">
-                Beneficiary: {ledger?.charityName || "A charity chosen by the crowd"}
+                {ledger?.charityName || "A charity chosen by the crowd"}
               </p>
             </div>
             <p className="text-4xl font-semibold text-emerald-200 tabular-nums">
@@ -114,7 +113,7 @@ export default function About() {
 
           {ledger && ledger.recentContributions.length > 0 && (
             <div className="mt-5 pt-4 border-t border-emerald-400/20">
-              <p className="text-xs text-emerald-200/80 mb-2">Recent demo contributions</p>
+              <p className="text-xs text-emerald-200/80 mb-2">Recent contributions</p>
               <div className="space-y-1.5 max-h-52 overflow-y-auto">
                 {ledger.recentContributions.map((c) => (
                   <div
@@ -122,7 +121,7 @@ export default function About() {
                     className="flex items-center justify-between gap-2 text-xs text-slate-300"
                   >
                     <span className="truncate">
-                      {c.nickname} bought {formatItemLabel(c.powerupId)}{" "}
+                      {c.nickname} · {formatItemLabel(c.powerupId)}{" "}
                       {c.paymentMethod === "coins"
                         ? `(${c.coinsSpent} coins, ${c.charitySource || SPONSOR_MATCH_LABEL})`
                         : `(${formatGbp(c.paidPence)} demo)`}
@@ -137,32 +136,25 @@ export default function About() {
           )}
         </section>
 
-        {/* Section 1: The prize */}
+        {/* The prize */}
         <section className="rounded-3xl strata-glass p-6 space-y-3">
           <h2 className="text-lg font-medium text-white flex items-center gap-2">
             <Trophy className="w-5 h-5 text-amber-300" />
             The prize
           </h2>
           <p className="text-sm text-slate-300 leading-relaxed">
-            Current round prize:{" "}
-            <span className="text-amber-200 font-medium">
-              {ledger?.prizeText || "A mystery prize from the host"}
-            </span>
-            . The event host holds the prize and hands it over in person or by direct arrangement right after the round ends.
-          </p>
-          <p className="text-sm text-slate-300 leading-relaxed">
-            When the Core breaks, the winning player receives a unique 6-character claim code that also appears on the host console. On the winner screen, the winner can choose to keep the prize, give it to charity, or split it.
+            The event host holds the round prize and hands it over directly after the Core breaks. The winner receives a 6-character claim code matching the host console, and can choose to keep the prize, give it to charity, or split it.
           </p>
         </section>
 
-        {/* Section 2: Where the money goes */}
+        {/* Where the money goes */}
         <section className="rounded-3xl strata-glass p-6 space-y-4">
           <h2 className="text-lg font-medium text-white flex items-center gap-2">
             <Heart className="w-5 h-5 text-rose-300" />
             Where the money goes
           </h2>
           <p className="text-sm text-slate-300 leading-relaxed">
-            Every tool can be earned free with coins, or tried using the demo checkout button. This demo uses no real payments and takes no card details.
+            Every tool can be earned free with coins, or tried using the demo checkout button. This demo takes no real payments or card details.
           </p>
 
           <div className="overflow-x-auto">
@@ -170,7 +162,7 @@ export default function About() {
               <thead className="text-xs uppercase tracking-wider text-slate-400 border-b border-white/10">
                 <tr>
                   <th className="py-2.5 pr-4">Item</th>
-                  <th className="py-2.5 pr-4">Coin cost</th>
+                  <th className="py-2.5 pr-4">Coins</th>
                   <th className="py-2.5 pr-4">Demo price</th>
                   <th className="py-2.5">Charity share</th>
                 </tr>
@@ -179,7 +171,7 @@ export default function About() {
                 {POWERUPS.map((p) => (
                   <tr key={p.id}>
                     <td className="py-3 pr-4 font-medium">{p.name}</td>
-                    <td className="py-3 pr-4 tabular-nums">{p.coinCost} coins</td>
+                    <td className="py-3 pr-4 tabular-nums">{p.coinCost}</td>
                     <td className="py-3 pr-4 tabular-nums">{formatGbp(p.pricePence)}</td>
                     <td className="py-3 text-emerald-300 tabular-nums">
                       {p.charityPercent}% ({formatGbp(p.charityPence)})
@@ -187,16 +179,16 @@ export default function About() {
                   </tr>
                 ))}
                 <tr>
-                  <td className="py-3 pr-4 font-medium">Tile Stamp (1 tile)</td>
-                  <td className="py-3 pr-4 tabular-nums">{STAMP_COIN_COST} coins</td>
+                  <td className="py-3 pr-4 font-medium">Stamp</td>
+                  <td className="py-3 pr-4 tabular-nums">{STAMP_COIN_COST}</td>
                   <td className="py-3 pr-4 tabular-nums">{formatGbp(STAMP_PRICE_PENCE)}</td>
                   <td className="py-3 text-emerald-300 tabular-nums">
                     {STAMP_CHARITY_PERCENT}% ({formatGbp(STAMP_CHARITY_PENCE)})
                   </td>
                 </tr>
                 <tr>
-                  <td className="py-3 pr-4 font-medium">Paint Tank Refill</td>
-                  <td className="py-3 pr-4 tabular-nums">{PAINT_REFILL_COIN_COST} coins</td>
+                  <td className="py-3 pr-4 font-medium">Ink Refill</td>
+                  <td className="py-3 pr-4 tabular-nums">{PAINT_REFILL_COIN_COST}</td>
                   <td className="py-3 pr-4 text-slate-500">Coins only</td>
                   <td className="py-3 text-emerald-300 tabular-nums">
                     {formatGbp(COIN_SPONSOR_MATCH_PENCE)} ({SPONSOR_MATCH_LABEL})
@@ -205,26 +197,22 @@ export default function About() {
               </tbody>
             </table>
           </div>
-
-          <p className="text-xs text-slate-400 leading-relaxed">
-            Every coin purchase (power-ups, paint refills, and tile stamps) also adds {formatGbp(COIN_SPONSOR_MATCH_PENCE)} from a sponsor pool ({SPONSOR_MATCH_LABEL}), so the charity counter grows visibly as the room plays.
-          </p>
         </section>
 
-        {/* Section 3: Fair play */}
+        {/* Fair play */}
         <section className="rounded-3xl strata-glass p-6 space-y-3">
           <h2 className="text-lg font-medium text-white flex items-center gap-2">
             <ShieldCheck className="w-5 h-5 text-sky-300" />
             Fair play
           </h2>
           <p className="text-sm text-slate-300 leading-relaxed">
-            Taps are always free and unlimited. There are no tap caps or paywalls to play. Power-ups only speed things up, and coins are earned simply by tapping, playing the Odd One Out puzzle, or completing small kind acts.
+            Taps are free and unlimited. Coins are earned by tapping, playing quick mini-games, or sharing a Shar link with a friend.
           </p>
           <p className="text-sm text-slate-300 leading-relaxed">
-            Shar collects no personal data, phone numbers, contacts, or message content. Your device gets an anonymous random ID in your browser and a friendly editable nickname. The host verifies the winner in person or using the 6-character claim code.
+            Draw mode lets you sketch freehand on any exposed tile across any layer, using a free ink tank that refills slowly over 30 seconds. Eraser removes only your own strokes, and drawings and stamps disappear when their tile breaks.
           </p>
           <p className="text-sm text-slate-300 leading-relaxed">
-            Paint mode includes a free 20-tile tank that tops itself up by 1 tile every 3 seconds, and painting never breaks tiles. Single-tile image stamps stay hidden until the host approves them, and disappear once that tile is broken. Anyone can report a nickname to the host at any time.
+            Shar collects no personal data, phone numbers, or contacts. Your browser stores only an anonymous device ID and your chosen nickname.
           </p>
         </section>
 

@@ -1,27 +1,191 @@
-import type { LayerKey } from "@shared/strata";
+import {
+  SOUND_SLOT_MAP,
+  isLoopSoundSlot,
+  normalizeSoundSlotKey,
+  type LayerKey,
+} from "@shared/strata";
 
-interface UploadedSlotMeta {
+export interface SoundVariantMeta {
+  id: number;
   slotKey: string;
   audioUrl: string;
   fileName: string;
+  sizeBytes: number;
 }
 
-const MAX_SIMULTANEOUS_VOICES = 8;
+export interface SoundSlotState {
+  slotKey: string;
+  volume: number;
+  variants: SoundVariantMeta[];
+}
 
-class StrataSoundEngine {
+interface DecodedVariant {
+  buffer: AudioBuffer;
+  normGain: number;
+}
+
+const TARGET_ONESHOT_RMS = 0.18;
+const LOOP_ATTENUATION_LINEAR = Math.pow(10, -8 / 20); // loops ~8 dB quieter than one-shots
+const TARGET_LOOP_RMS = TARGET_ONESHOT_RMS * LOOP_ATTENUATION_LINEAR;
+const MAX_SIMULTANEOUS_VOICES = 10;
+
+function clamp(v: number, lo: number, hi: number): number {
+  return Math.max(lo, Math.min(hi, v));
+}
+
+function measureBufferRms(buffer: AudioBuffer): number {
+  let sumSq = 0;
+  let activeSamples = 0;
+  const threshold = 0.003; // ignore leading/trailing silence (< -50 dBFS)
+  for (let ch = 0; ch < buffer.numberOfChannels; ch++) {
+    const data = buffer.getChannelData(ch);
+    for (let i = 0; i < data.length; i++) {
+      const s = data[i];
+      if (Math.abs(s) >= threshold) {
+        sumSq += s * s;
+        activeSamples++;
+      }
+    }
+  }
+  if (activeSamples === 0) return 0.1;
+  return Math.sqrt(sumSq / activeSamples);
+}
+
+function randomPitchJitter(): number {
+  // ±4% pitch shift
+  return 0.96 + Math.random() * 0.08;
+}
+
+function randomGainJitter(): number {
+  // ±2 dB gain shift
+  const db = Math.random() * 4 - 2;
+  return Math.pow(10, db / 20);
+}
+
+class SharSoundEngine {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
-  private ambientGain: GainNode | null = null;
+  private compressor: DynamicsCompressorNode | null = null;
+  private limiter: DynamicsCompressorNode | null = null;
+  private noiseBuffer: AudioBuffer | null = null;
+  private brushLoopBuffer: AudioBuffer | null = null;
+
   private activeVoices = 0;
-  private recentBreakTimestamps: number[] = [];
   private muted = false;
   private masterVolume = 0.85;
-  private uploadedSlots: Record<string, UploadedSlotMeta> = {};
-  private decodedCache = new Map<string, AudioBuffer>();
-  private loadingPromises = new Map<string, Promise<AudioBuffer | null>>();
+
+  private slotsMap = new Map<string, SoundSlotState>();
+  private decodedCache = new Map<number, DecodedVariant>();
+  private loadingPromises = new Map<number, Promise<DecodedVariant | null>>();
+  private lastPickedBySlot = new Map<string, string>();
+  private slotsLoaded = false;
+
+  // Ambient loop state
   private currentAmbientLayer: LayerKey | null = null;
   private ambientStopper: (() => void) | null = null;
-  private slotsLoaded = false;
+  private ambientGainNode: GainNode | null = null;
+
+  // Looping brush draw sound state (paint_dab slot)
+  private brushActive = false;
+  private brushStopper: (() => void) | null = null;
+  private brushGainNode: GainNode | null = null;
+  private brushToken = 0;
+
+  private ensureContext(): AudioContext | null {
+    if (typeof window === "undefined") return null;
+    if (!this.ctx) {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      if (!AudioCtx) return null;
+      this.ctx = new AudioCtx();
+
+      this.masterGain = this.ctx.createGain();
+      this.masterGain.gain.value = this.muted ? 0 : this.masterVolume;
+
+      // Gentle glue compressor on master bus
+      this.compressor = this.ctx.createDynamicsCompressor();
+      this.compressor.threshold.value = -14;
+      this.compressor.knee.value = 12;
+      this.compressor.ratio.value = 3.0;
+      this.compressor.attack.value = 0.006;
+      this.compressor.release.value = 0.14;
+
+      // Hard safety limiter so nothing clips or jumps out
+      this.limiter = this.ctx.createDynamicsCompressor();
+      this.limiter.threshold.value = -1.5;
+      this.limiter.knee.value = 0;
+      this.limiter.ratio.value = 20.0;
+      this.limiter.attack.value = 0.001;
+      this.limiter.release.value = 0.06;
+
+      this.masterGain.connect(this.compressor);
+      this.compressor.connect(this.limiter);
+      this.limiter.connect(this.ctx.destination);
+
+      this.noiseBuffer = this.createNoiseBuffer(this.ctx);
+      this.brushLoopBuffer = this.createBrushLoopBuffer(this.ctx);
+    }
+    return this.ctx;
+  }
+
+  private createNoiseBuffer(ctx: AudioContext): AudioBuffer {
+    const length = Math.floor(ctx.sampleRate * 1.5);
+    const buffer = ctx.createBuffer(1, length, ctx.sampleRate);
+    const data = buffer.getChannelData(0);
+    for (let i = 0; i < length; i++) {
+      data[i] = Math.random() * 2 - 1;
+    }
+    return buffer;
+  }
+
+  private createBrushLoopBuffer(ctx: AudioContext): AudioBuffer {
+    // 2.2s seamless loop of soft brush texture, RMS-normalised to TARGET_LOOP_RMS (-8 dB)
+    const length = Math.floor(ctx.sampleRate * 2.2);
+    const buffer = ctx.createBuffer(1, length, ctx.sampleRate);
+    const data = buffer.getChannelData(0);
+    let lp = 0;
+    let prev = 0;
+    for (let i = 0; i < length; i++) {
+      const white = Math.random() * 2 - 1;
+      lp = lp * 0.82 + white * 0.18;
+      const hp = lp - prev * 0.72;
+      prev = lp;
+      const mod = 0.85 + 0.15 * Math.sin((i / length) * Math.PI * 6);
+      data[i] = hp * mod;
+    }
+    const fade = Math.min(2048, Math.floor(length * 0.08));
+    for (let i = 0; i < fade; i++) {
+      const t = i / fade;
+      data[i] = data[i] * t + data[length - fade + i] * (1 - t);
+    }
+    const rms = measureBufferRms(buffer);
+    const scale = clamp(TARGET_LOOP_RMS / Math.max(0.001, rms), 0.1, 4.0);
+    for (let i = 0; i < length; i++) {
+      data[i] *= scale;
+    }
+    return buffer;
+  }
+
+  public unlock(): AudioContext | null {
+    const ctx = this.ensureContext();
+    if (!ctx) return null;
+    if (ctx.state === "suspended") {
+      ctx.resume().catch(() => {});
+    }
+    if (!this.slotsLoaded) {
+      void this.refreshUploadedSlots();
+    }
+    return ctx;
+  }
+
+  public isRunning(): boolean {
+    return Boolean(this.ctx && this.ctx.state === "running");
+  }
+
+  public isMuted(): boolean {
+    return this.muted;
+  }
 
   public setMuted(muted: boolean) {
     this.muted = muted;
@@ -29,52 +193,46 @@ class StrataSoundEngine {
       this.masterGain.gain.setTargetAtTime(
         muted ? 0 : this.masterVolume,
         this.ctx.currentTime,
-        0.04
+        0.025
       );
     }
-  }
-
-  public isMuted(): boolean {
-    return this.muted;
-  }
-
-  public isRunning(): boolean {
-    return Boolean(this.ctx && this.ctx.state === "running");
+    if (muted) {
+      this.stopAmbient();
+      this.setBrushLoopActive(false);
+    } else if (this.currentAmbientLayer) {
+      this.startAmbient(this.currentAmbientLayer);
+    }
   }
 
   public setMasterVolume(vol: number) {
-    this.masterVolume = Math.max(0, Math.min(1, vol));
+    this.masterVolume = clamp(vol, 0, 1);
     if (this.masterGain && this.ctx && !this.muted) {
-      this.masterGain.gain.setTargetAtTime(this.masterVolume, this.ctx.currentTime, 0.05);
+      this.masterGain.gain.setTargetAtTime(this.masterVolume, this.ctx.currentTime, 0.025);
     }
   }
 
-  /**
-   * Unlock AudioContext on first user gesture (required on iOS Safari).
-   */
-  public unlock(): AudioContext | null {
-    if (typeof window === "undefined") return null;
-    if (!this.ctx) {
-      const Ctor =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      if (!Ctor) return null;
-      this.ctx = new Ctor();
-      this.masterGain = this.ctx.createGain();
-      this.masterGain.gain.value = this.muted ? 0 : this.masterVolume;
-      this.masterGain.connect(this.ctx.destination);
+  public getSlotVolume(slotKey: string): number {
+    const norm = normalizeSoundSlotKey(slotKey);
+    return clamp(this.slotsMap.get(norm)?.volume ?? 1, 0, 1.5);
+  }
 
-      this.ambientGain = this.ctx.createGain();
-      this.ambientGain.gain.value = 0.16;
-      this.ambientGain.connect(this.masterGain);
+  public setSlotVolume(slotKey: string, volume: number) {
+    const norm = normalizeSoundSlotKey(slotKey);
+    const clamped = clamp(volume, 0, 1.5);
+    const existing = this.slotsMap.get(norm);
+    if (existing) {
+      existing.volume = clamped;
+    } else {
+      this.slotsMap.set(norm, { slotKey: norm, volume: clamped, variants: [] });
     }
-    if (this.ctx.state === "suspended") {
-      this.ctx.resume().catch(() => {});
+    if (this.ctx && this.ambientGainNode && this.currentAmbientLayer) {
+      if (norm === `${this.currentAmbientLayer}_ambient_loop`) {
+        this.ambientGainNode.gain.setTargetAtTime(clamped, this.ctx.currentTime, 0.04);
+      }
     }
-    if (!this.slotsLoaded) {
-      void this.refreshUploadedSlots();
+    if (this.ctx && this.brushGainNode && norm === "paint_dab" && this.brushActive) {
+      this.brushGainNode.gain.setTargetAtTime(clamped * 0.72, this.ctx.currentTime, 0.04);
     }
-    return this.ctx;
   }
 
   public async refreshUploadedSlots(): Promise<void> {
@@ -83,304 +241,415 @@ class StrataSoundEngine {
       const res = await fetch("/api/strata/sounds", { cache: "no-store" });
       if (!res.ok) return;
       const data = await res.json();
-      if (data?.slots) {
-        this.uploadedSlots = data.slots;
-        this.decodedCache.clear();
-        if (this.ctx) {
-          for (const slotKey of Object.keys(this.uploadedSlots)) {
-            void this.getDecodedSlot(slotKey);
+      if (!data?.ok || !data.slots) return;
+
+      const validIds = new Set<number>();
+      this.slotsMap.clear();
+      for (const [k, raw] of Object.entries(data.slots)) {
+        const slot = raw as SoundSlotState;
+        const norm = normalizeSoundSlotKey(k);
+        const variants = Array.isArray(slot.variants) ? slot.variants : [];
+        for (const v of variants) validIds.add(v.id);
+        this.slotsMap.set(norm, {
+          slotKey: norm,
+          volume: clamp(Number(slot.volume ?? 1), 0, 1.5),
+          variants,
+        });
+      }
+      Array.from(this.decodedCache.keys()).forEach((id) => {
+        if (!validIds.has(id)) this.decodedCache.delete(id);
+      });
+      if (this.ctx) {
+        Array.from(this.slotsMap.values()).forEach((slot) => {
+          const isLoop = isLoopSoundSlot(slot.slotKey);
+          for (const v of slot.variants) {
+            void this.loadVariantBuffer(v, isLoop);
           }
-        }
+        });
       }
     } catch {
-      // Fallback to WebAudio synth silently
+      // Fall back to procedural audio silently
     }
   }
 
-  private async getDecodedSlot(slotKey: string): Promise<AudioBuffer | null> {
-    const meta = this.uploadedSlots[slotKey];
-    if (!meta || !this.ctx) return null;
-    const cached = this.decodedCache.get(slotKey);
+  private async loadVariantBuffer(
+    variant: SoundVariantMeta,
+    isLoop: boolean
+  ): Promise<DecodedVariant | null> {
+    const cached = this.decodedCache.get(variant.id);
     if (cached) return cached;
-    const existing = this.loadingPromises.get(slotKey);
-    if (existing) return existing;
 
-    const p = (async () => {
+    const inflight = this.loadingPromises.get(variant.id);
+    if (inflight) return inflight;
+
+    const ctx = this.ensureContext();
+    if (!ctx) return null;
+
+    const promise = (async (): Promise<DecodedVariant | null> => {
       try {
-        const res = await fetch(meta.audioUrl);
+        const res = await fetch(variant.audioUrl);
         if (!res.ok) return null;
         const arr = await res.arrayBuffer();
-        if (!this.ctx) return null;
-        const buf = await this.ctx.decodeAudioData(arr.slice(0));
-        this.decodedCache.set(slotKey, buf);
-        return buf;
+        const decoded = await ctx.decodeAudioData(arr.slice(0));
+        const rms = measureBufferRms(decoded);
+        const targetRms = isLoop ? TARGET_LOOP_RMS : TARGET_ONESHOT_RMS;
+        const normGain = clamp(targetRms / Math.max(0.002, rms), 0.12, 4.5);
+        const entry: DecodedVariant = { buffer: decoded, normGain };
+        this.decodedCache.set(variant.id, entry);
+        return entry;
       } catch {
         return null;
       } finally {
-        this.loadingPromises.delete(slotKey);
+        this.loadingPromises.delete(variant.id);
       }
     })();
 
-    this.loadingPromises.set(slotKey, p);
-    return p;
+    this.loadingPromises.set(variant.id, promise);
+    return promise;
   }
 
-  private computeDuckFactor(): number {
-    const now = performance.now();
-    this.recentBreakTimestamps = this.recentBreakTimestamps.filter((t) => now - t < 100);
-    this.recentBreakTimestamps.push(now);
-    const count = this.recentBreakTimestamps.length;
-    if (count <= 1) return 1.0;
-    return Math.max(0.32, 1 / Math.sqrt(count));
+  private pickNonRepeating<T extends { id: string }>(slotKey: string, items: T[]): T {
+    if (items.length <= 1) return items[0];
+    const lastId = this.lastPickedBySlot.get(slotKey);
+    const candidates = items.filter((item) => item.id !== lastId);
+    const pool = candidates.length > 0 ? candidates : items;
+    const chosen = pool[Math.floor(Math.random() * pool.length)];
+    this.lastPickedBySlot.set(slotKey, chosen.id);
+    return chosen;
   }
 
-  private randomPitch(): number {
-    return 0.95 + Math.random() * 0.1; // +/- 5%
-  }
+  private playDecodedOneShot(
+    decoded: DecodedVariant,
+    slotVolume: number,
+    pitchMult: number,
+    gainJitter: number
+  ) {
+    const ctx = this.ensureContext();
+    if (!ctx || !this.masterGain || this.muted) return;
+    if (this.activeVoices >= MAX_SIMULTANEOUS_VOICES) return;
+    if (ctx.state === "suspended") ctx.resume().catch(() => {});
 
-  private playBuffer(buf: AudioBuffer, gainScale = 1, pitch = 1): boolean {
-    if (!this.ctx || !this.masterGain || this.muted) return false;
-    if (this.activeVoices >= MAX_SIMULTANEOUS_VOICES) return false;
+    const src = ctx.createBufferSource();
+    src.buffer = decoded.buffer;
+    src.playbackRate.value = clamp(pitchMult, 0.7, 1.4);
 
-    const src = this.ctx.createBufferSource();
-    src.buffer = buf;
-    src.playbackRate.value = pitch;
-    const gain = this.ctx.createGain();
-    gain.gain.value = Math.max(0.05, Math.min(1.2, gainScale));
-    src.connect(gain);
-    gain.connect(this.masterGain);
+    const g = ctx.createGain();
+    g.gain.value = clamp(decoded.normGain * slotVolume * gainJitter, 0, 4.5);
+    src.connect(g);
+    g.connect(this.masterGain);
 
     this.activeVoices++;
     src.onended = () => {
       this.activeVoices = Math.max(0, this.activeVoices - 1);
       src.disconnect();
-      gain.disconnect();
+      g.disconnect();
     };
     src.start();
-    return true;
   }
 
-  public async playSlotDirect(slotKey: string, gainScale = 0.85) {
+  public async playUploadedVariant(slotKey: string, variantId: number) {
+    const norm = normalizeSoundSlotKey(slotKey);
+    const slot = this.slotsMap.get(norm);
+    const variant = slot?.variants.find((v) => v.id === variantId);
+    if (!variant) return;
     const ctx = this.unlock();
-    if (!ctx || this.muted) return;
-    const buf = await this.getDecodedSlot(slotKey);
-    if (buf) {
-      this.playBuffer(buf, gainScale, this.randomPitch());
+    if (!ctx) return;
+    if (ctx.state === "suspended") await ctx.resume().catch(() => {});
+    const isLoop = isLoopSoundSlot(norm);
+    const decoded = await this.loadVariantBuffer(variant, isLoop);
+    if (!decoded) return;
+    this.playDecodedOneShot(decoded, this.getSlotVolume(norm), 1.0, 1.0);
+  }
+
+  public playBuiltinVariant(slotKey: string, variantIdx: number) {
+    const norm = normalizeSoundSlotKey(slotKey);
+    const ctx = this.unlock();
+    if (!ctx || !this.masterGain || this.muted) return;
+    this.playProceduralSlot(norm, variantIdx, this.getSlotVolume(norm), 1.0, 1.0);
+  }
+
+  public playRandomForSlot(slotKey: string) {
+    const norm = normalizeSoundSlotKey(slotKey);
+    const ctx = this.unlock();
+    if (!ctx || !this.masterGain || this.muted) return;
+
+    const slot = this.slotsMap.get(norm);
+    const slotVol = this.getSlotVolume(norm);
+    const isLoop = isLoopSoundSlot(norm);
+    const pitch = randomPitchJitter();
+    const jitter = randomGainJitter();
+
+    const uploaded = slot?.variants ?? [];
+    if (uploaded.length > 0) {
+      const picked = this.pickNonRepeating(
+        norm,
+        uploaded.map((v) => ({ id: `up:${v.id}`, meta: v }))
+      );
+      const cached = this.decodedCache.get(picked.meta.id);
+      if (cached) {
+        this.playDecodedOneShot(cached, slotVol, pitch, jitter);
+        return;
+      }
+      void this.loadVariantBuffer(picked.meta, isLoop).then((dec) => {
+        if (dec) this.playDecodedOneShot(dec, slotVol, pitch, jitter);
+      });
       return;
     }
-    this.playSynthForSlot(slotKey, gainScale);
+
+    const builtinCount = Math.max(1, SOUND_SLOT_MAP[norm]?.builtinCount ?? 3);
+    const picked = this.pickNonRepeating(
+      norm,
+      Array.from({ length: builtinCount }, (_, i) => ({ id: `gen:${i}`, idx: i }))
+    );
+    this.playProceduralSlot(norm, picked.idx, slotVol, pitch, jitter);
   }
 
   public playTap(layer: LayerKey) {
-    const ctx = this.unlock();
-    if (!ctx || this.muted || this.activeVoices >= MAX_SIMULTANEOUS_VOICES) return;
-    const variant = Math.floor(Math.random() * 3) + 1;
-    const key = layer === "core" ? "crystal_tap_1" : `${layer}_tap_${variant}`;
-    const meta = this.uploadedSlots[key];
-    if (meta) {
-      const cached = this.decodedCache.get(key);
-      if (cached) {
-        this.playBuffer(cached, 0.72, this.randomPitch());
-        return;
-      }
-      void this.getDecodedSlot(key);
-    }
-    this.playSynthTap(layer, 0.68);
+    this.playRandomForSlot(layer === "core" ? "crystal_tap" : `${layer}_tap`);
   }
 
   public playBreak(layer: LayerKey) {
-    const ctx = this.unlock();
-    if (!ctx || this.muted || this.activeVoices >= MAX_SIMULTANEOUS_VOICES) return;
-    const duck = this.computeDuckFactor();
-    const variant = Math.floor(Math.random() * 3) + 1;
-    const key = layer === "core" ? "core_reveal" : `${layer}_break_${variant}`;
-    const meta = this.uploadedSlots[key];
-    if (meta) {
-      const cached = this.decodedCache.get(key);
-      if (cached) {
-        this.playBuffer(cached, 0.9 * duck, this.randomPitch());
-        return;
-      }
-      void this.getDecodedSlot(key);
+    if (layer === "core") {
+      this.playCoreReveal();
+      return;
     }
-    this.playSynthBreak(layer, 0.85 * duck);
+    this.playRandomForSlot(`${layer}_break`);
   }
 
   public playCollapse(layer: LayerKey) {
-    const ctx = this.unlock();
-    if (!ctx || this.muted) return;
-    // Short low rumble first, then delayed collapse flourish
-    this.playLowRumble(0.22);
-    const key = `${layer}_collapse`;
-    window.setTimeout(() => {
-      if (this.muted) return;
-      const cached = this.decodedCache.get(key);
-      if (cached) {
-        this.playBuffer(cached, 0.95, 1);
-      } else {
-        void this.getDecodedSlot(key);
-        this.playSynthCollapse(layer);
-      }
-    }, 170);
+    if (layer === "core") {
+      this.playCoreReveal();
+      return;
+    }
+    this.playRandomForSlot(`${layer}_collapse`);
   }
 
   public playCoreReveal() {
-    const ctx = this.unlock();
-    if (!ctx || this.muted) return;
-    const cached = this.decodedCache.get("core_reveal");
-    if (cached) {
-      this.playBuffer(cached, 1.0, 1);
-      return;
-    }
-    void this.getDecodedSlot("core_reveal");
-    this.playSynthCoreReveal();
+    this.playRandomForSlot("core_reveal");
   }
 
-  public playUiEvent(
-    slot:
-      | "powerup_buy"
-      | "surge_start"
-      | "ui_tick"
-      | "workshop_success"
-      | "graffiti_stroke"
-      | "chisel_activate"
-      | "shockwave_hit"
-      | "paint_dab"
-      | "stamp_placed"
-      | "kind_link_opened"
-      | "layer_revealed"
-  ) {
-    const ctx = this.unlock();
-    if (!ctx || this.muted) return;
-    const cached = this.decodedCache.get(slot);
-    if (cached) {
-      const vol =
-        slot === "graffiti_stroke" || slot === "ui_tick" || slot === "paint_dab" ? 0.48 : 0.78;
-      this.playBuffer(cached, vol, this.randomPitch());
-      return;
-    }
-    void this.getDecodedSlot(slot);
-    this.playSynthForSlot(
-      slot,
-      slot === "graffiti_stroke" || slot === "paint_dab" ? 0.45 : 0.72
-    );
+  public playUiEvent(slotKey: string) {
+    this.playRandomForSlot(slotKey);
   }
 
-  /**
-   * Crossfade ambient layer loop when layer changes.
-   * Deeper layers feel lower, Crystal layer brighter.
-   */
-  public setAmbientLayer(layer: LayerKey | null) {
-    if (layer === this.currentAmbientLayer) return;
-    this.currentAmbientLayer = layer;
-    if (this.ambientStopper) {
-      this.ambientStopper();
-      this.ambientStopper = null;
+  // ============================================================================
+  // SOFT LOOPING BRUSH SOUND WHILE DRAWING (paint_dab slot, -8 dB loop level)
+  // ============================================================================
+
+  public setBrushLoopActive(active: boolean) {
+    if (active === this.brushActive) return;
+    this.brushActive = active;
+    this.brushToken += 1;
+    const token = this.brushToken;
+
+    if (!active) {
+      if (this.brushStopper) {
+        this.brushStopper();
+        this.brushStopper = null;
+      }
+      this.brushGainNode = null;
+      return;
     }
-    if (!layer || !this.ctx || !this.ambientGain || this.muted) return;
 
-    const ctx = this.ctx;
-    const target = this.ambientGain;
-    const slotKey = `${layer}_ambient_loop`;
+    if (this.muted) return;
+    const ctx = this.unlock();
+    if (!ctx || !this.masterGain) return;
 
-    const startDrone = () => {
-      const freqs: Record<LayerKey, [number, number]> = {
-        glass: [220, 330],
-        ice: [196, 293.66],
-        stone: [98, 146.83],
-        metal: [82.41, 123.47],
-        crystal: [261.63, 392.0],
-        core: [174.61, 261.63],
-      };
-      const [f1, f2] = freqs[layer];
-      const g = ctx.createGain();
-      g.gain.setValueAtTime(0.0001, ctx.currentTime);
-      g.gain.exponentialRampToValueAtTime(0.32, ctx.currentTime + 1.1);
+    const slot = this.slotsMap.get("paint_dab");
+    const slotVol = this.getSlotVolume("paint_dab");
+    const uploaded = slot?.variants ?? [];
 
-      const filter = ctx.createBiquadFilter();
-      filter.type = "lowpass";
-      filter.frequency.value = layer === "crystal" || layer === "glass" ? 950 : 380;
+    const startWithBuffer = (buffer: AudioBuffer, normGain: number) => {
+      if (!this.brushActive || token !== this.brushToken || this.muted || !this.ctx || !this.masterGain) {
+        return;
+      }
+      if (this.brushStopper) {
+        this.brushStopper();
+        this.brushStopper = null;
+      }
 
-      const osc1 = ctx.createOscillator();
-      osc1.type = "sine";
-      osc1.frequency.value = f1;
-      const osc2 = ctx.createOscillator();
-      osc2.type = "triangle";
-      osc2.frequency.value = f2;
-      osc2.detune.value = 4;
+      const now = this.ctx.currentTime;
+      const src = this.ctx.createBufferSource();
+      src.buffer = buffer;
+      src.loop = true;
+      src.playbackRate.value = randomPitchJitter();
 
-      osc1.connect(filter);
-      osc2.connect(filter);
-      filter.connect(g);
-      g.connect(target);
-      osc1.start();
-      osc2.start();
+      const lp = this.ctx.createBiquadFilter();
+      lp.type = "lowpass";
+      lp.frequency.value = 2600;
 
-      return () => {
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime(0.0001, now);
+      g.gain.linearRampToValueAtTime(clamp(normGain * slotVol * 0.72, 0.001, 2.0), now + 0.06);
+
+      src.connect(lp);
+      lp.connect(g);
+      g.connect(this.masterGain);
+      src.start(now);
+
+      this.brushGainNode = g;
+      this.brushStopper = () => {
         try {
-          const now = ctx.currentTime;
-          g.gain.cancelScheduledValues(now);
-          g.gain.setValueAtTime(Math.max(0.0001, g.gain.value), now);
-          g.gain.exponentialRampToValueAtTime(0.0001, now + 0.8);
-          window.setTimeout(() => {
-            try {
-              osc1.stop();
-              osc2.stop();
-              osc1.disconnect();
-              osc2.disconnect();
-              filter.disconnect();
-              g.disconnect();
-            } catch {
-              // ignore
-            }
-          }, 900);
+          const t = this.ctx?.currentTime ?? 0;
+          g.gain.cancelScheduledValues(t);
+          g.gain.setValueAtTime(Math.max(0.0001, g.gain.value), t);
+          g.gain.exponentialRampToValueAtTime(0.0001, t + 0.085);
+          src.stop(t + 0.1);
         } catch {
           // ignore
         }
       };
     };
 
-    if (this.uploadedSlots[slotKey]) {
-      void this.getDecodedSlot(slotKey).then((buf) => {
-        if (this.currentAmbientLayer !== layer || !this.ctx || !this.ambientGain) return;
-        if (!buf) {
-          this.ambientStopper = startDrone();
+    if (uploaded.length > 0) {
+      const picked = this.pickNonRepeating(
+        "paint_dab",
+        uploaded.map((v) => ({ id: `up:${v.id}`, meta: v }))
+      );
+      const cached = this.decodedCache.get(picked.meta.id);
+      if (cached) {
+        startWithBuffer(cached.buffer, cached.normGain);
+        return;
+      }
+      void this.loadVariantBuffer(picked.meta, true).then((dec) => {
+        if (dec) startWithBuffer(dec.buffer, dec.normGain);
+        else if (this.brushLoopBuffer) startWithBuffer(this.brushLoopBuffer, 1.0);
+      });
+      return;
+    }
+
+    if (this.brushLoopBuffer) {
+      startWithBuffer(this.brushLoopBuffer, 1.0);
+    }
+  }
+
+  // ============================================================================
+  // AMBIENT LAYER LOOP (-8 dB quieter than one-shots)
+  // ============================================================================
+
+  public setAmbientLayer(layer: LayerKey | null) {
+    if (this.currentAmbientLayer === layer) return;
+    this.currentAmbientLayer = layer;
+    this.stopAmbient();
+    if (layer && !this.muted) {
+      this.startAmbient(layer);
+    }
+  }
+
+  private stopAmbient() {
+    if (this.ambientStopper) {
+      this.ambientStopper();
+      this.ambientStopper = null;
+    }
+    this.ambientGainNode = null;
+  }
+
+  private startAmbient(layer: LayerKey) {
+    const ctx = this.ctx;
+    if (!ctx || !this.masterGain || this.muted) return;
+    if (ctx.state === "suspended") return;
+
+    const slotKey = `${layer}_ambient_loop`;
+    const slotVol = this.getSlotVolume(slotKey);
+    const uploaded = this.slotsMap.get(slotKey)?.variants ?? [];
+
+    if (uploaded.length > 0) {
+      const picked = this.pickNonRepeating(
+        slotKey,
+        uploaded.map((v) => ({ id: `up:${v.id}`, meta: v }))
+      );
+      void this.loadVariantBuffer(picked.meta, true).then((dec) => {
+        if (!dec || this.currentAmbientLayer !== layer || this.muted || !this.ctx || !this.masterGain) {
           return;
         }
+        this.stopAmbient();
+        const now = this.ctx.currentTime;
         const src = this.ctx.createBufferSource();
-        src.buffer = buf;
+        src.buffer = dec.buffer;
         src.loop = true;
-        const g = this.ctx.createGain();
-        g.gain.setValueAtTime(0.0001, this.ctx.currentTime);
-        g.gain.exponentialRampToValueAtTime(0.65, this.ctx.currentTime + 1.0);
-        src.connect(g);
-        g.connect(this.ambientGain);
-        src.start();
+
+        const normG = this.ctx.createGain();
+        normG.gain.value = dec.normGain;
+
+        const slotG = this.ctx.createGain();
+        slotG.gain.setValueAtTime(0.0001, now);
+        slotG.gain.linearRampToValueAtTime(slotVol, now + 0.6);
+
+        src.connect(normG);
+        normG.connect(slotG);
+        slotG.connect(this.masterGain);
+        src.start(now);
+
+        this.ambientGainNode = slotG;
         this.ambientStopper = () => {
           try {
-            const now = this.ctx!.currentTime;
-            g.gain.setValueAtTime(Math.max(0.0001, g.gain.value), now);
-            g.gain.exponentialRampToValueAtTime(0.0001, now + 0.8);
-            window.setTimeout(() => {
-              try {
-                src.stop();
-                src.disconnect();
-                g.disconnect();
-              } catch {
-                // ignore
-              }
-            }, 900);
+            const t = this.ctx?.currentTime ?? 0;
+            slotG.gain.cancelScheduledValues(t);
+            slotG.gain.linearRampToValueAtTime(0.0001, t + 0.35);
+            src.stop(t + 0.4);
           } catch {
             // ignore
           }
         };
       });
-    } else {
-      this.ambientStopper = startDrone();
+      return;
     }
+
+    const now = ctx.currentTime;
+    const baseFreqs: Record<LayerKey, [number, number]> = {
+      glass: [220, 330],
+      ice: [196, 293.66],
+      stone: [98, 146.83],
+      metal: [130.81, 196],
+      crystal: [261.63, 392],
+      core: [174.61, 261.63],
+    };
+    const [f1, f2] = baseFreqs[layer];
+
+    const osc1 = ctx.createOscillator();
+    const osc2 = ctx.createOscillator();
+    osc1.type = "sine";
+    osc2.type = "triangle";
+    osc1.frequency.value = f1;
+    osc2.frequency.value = f2;
+
+    const filter = ctx.createBiquadFilter();
+    filter.type = "lowpass";
+    filter.frequency.value = 520;
+
+    const baseG = ctx.createGain();
+    baseG.gain.value = 0.045 * LOOP_ATTENUATION_LINEAR;
+
+    const slotG = ctx.createGain();
+    slotG.gain.setValueAtTime(0.0001, now);
+    slotG.gain.linearRampToValueAtTime(slotVol, now + 0.7);
+
+    osc1.connect(filter);
+    osc2.connect(filter);
+    filter.connect(baseG);
+    baseG.connect(slotG);
+    slotG.connect(this.masterGain);
+
+    osc1.start(now);
+    osc2.start(now);
+
+    this.ambientGainNode = slotG;
+    this.ambientStopper = () => {
+      try {
+        const t = this.ctx?.currentTime ?? 0;
+        slotG.gain.cancelScheduledValues(t);
+        slotG.gain.linearRampToValueAtTime(0.0001, t + 0.3);
+        osc1.stop(t + 0.35);
+        osc2.stop(t + 0.35);
+      } catch {
+        // ignore
+      }
+    };
   }
 
-  // ---- WebAudio Synth Placeholders ----
+  // ============================================================================
+  // MULTI-VARIANT PROCEDURAL SYNTHESIS
+  // ============================================================================
 
   private trackVoice(durationSec: number) {
     this.activeVoices++;
@@ -389,387 +658,501 @@ class StrataSoundEngine {
     }, Math.ceil(durationSec * 1000) + 30);
   }
 
-  private playNoiseBurst(
-    duration: number,
-    filterType: BiquadFilterType,
-    freq: number,
-    q: number,
-    gainPeak: number
+  private playProceduralSlot(
+    slotKey: string,
+    variantIdx: number,
+    slotVol: number,
+    pitch: number,
+    jitter: number
   ) {
-    if (!this.ctx || !this.masterGain || this.activeVoices >= MAX_SIMULTANEOUS_VOICES) return;
     const ctx = this.ctx;
-    this.trackVoice(duration);
-    const len = Math.max(1, Math.floor(ctx.sampleRate * duration));
-    const buf = ctx.createBuffer(1, len, ctx.sampleRate);
-    const data = buf.getChannelData(0);
-    for (let i = 0; i < len; i++) {
-      data[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 1.5);
-    }
-    const src = ctx.createBufferSource();
-    src.buffer = buf;
-    const flt = ctx.createBiquadFilter();
-    flt.type = filterType;
-    flt.frequency.value = freq;
-    flt.Q.value = q;
-    const g = ctx.createGain();
-    g.gain.setValueAtTime(gainPeak, ctx.currentTime);
-    g.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + duration);
-    src.connect(flt);
-    flt.connect(g);
-    g.connect(this.masterGain);
-    src.start();
-  }
+    const master = this.masterGain;
+    if (!ctx || !master || this.activeVoices >= MAX_SIMULTANEOUS_VOICES) return;
 
-  private playSynthTap(layer: LayerKey, vol: number) {
-    if (!this.ctx || !this.masterGain || this.activeVoices >= MAX_SIMULTANEOUS_VOICES) return;
-    const ctx = this.ctx;
-    const now = ctx.currentTime;
-    const p = this.randomPitch();
-    this.trackVoice(0.18);
+    const vol = clamp(slotVol * jitter, 0, 2.5);
+    if (vol <= 0.001) return;
 
-    const osc = ctx.createOscillator();
-    const g = ctx.createGain();
-
-    if (layer === "glass") {
-      osc.type = "sine";
-      osc.frequency.setValueAtTime(1680 * p, now);
-      osc.frequency.exponentialRampToValueAtTime(1120 * p, now + 0.08);
-      g.gain.setValueAtTime(0.28 * vol, now);
-      g.gain.exponentialRampToValueAtTime(0.0001, now + 0.11);
-    } else if (layer === "ice") {
-      osc.type = "triangle";
-      osc.frequency.setValueAtTime(1150 * p, now);
-      osc.frequency.exponentialRampToValueAtTime(640 * p, now + 0.09);
-      g.gain.setValueAtTime(0.24 * vol, now);
-      g.gain.exponentialRampToValueAtTime(0.0001, now + 0.11);
-      this.playNoiseBurst(0.055, "highpass", 2800 * p, 1.2, 0.14 * vol);
-    } else if (layer === "stone") {
-      osc.type = "sine";
-      osc.frequency.setValueAtTime(195 * p, now);
-      osc.frequency.exponentialRampToValueAtTime(72 * p, now + 0.09);
-      g.gain.setValueAtTime(0.38 * vol, now);
-      g.gain.exponentialRampToValueAtTime(0.0001, now + 0.11);
-      this.playNoiseBurst(0.06, "bandpass", 520 * p, 1.4, 0.18 * vol);
-    } else if (layer === "metal") {
-      osc.type = "square";
-      osc.frequency.setValueAtTime(520 * p, now);
-      osc.frequency.exponentialRampToValueAtTime(480 * p, now + 0.14);
-      const flt = ctx.createBiquadFilter();
-      flt.type = "bandpass";
-      flt.frequency.value = 1850 * p;
-      flt.Q.value = 6;
-      g.gain.setValueAtTime(0.3 * vol, now);
-      g.gain.exponentialRampToValueAtTime(0.0001, now + 0.15);
-      osc.connect(flt);
-      flt.connect(g);
-      g.connect(this.masterGain);
-      osc.start(now);
-      osc.stop(now + 0.16);
+    if (slotKey.endsWith("_tap")) {
+      this.synthTap(ctx, master, slotKey.replace("_tap", "") as LayerKey, variantIdx, vol, pitch);
       return;
-    } else if (layer === "crystal") {
-      osc.type = "sine";
-      osc.frequency.setValueAtTime(988 * p, now);
-      osc.frequency.exponentialRampToValueAtTime(1480 * p, now + 0.14);
-      g.gain.setValueAtTime(0.24 * vol, now);
-      g.gain.exponentialRampToValueAtTime(0.0001, now + 0.18);
-    } else {
-      // Core
-      osc.type = "sine";
-      osc.frequency.setValueAtTime(392 * p, now);
-      osc.frequency.exponentialRampToValueAtTime(587.33 * p, now + 0.18);
-      g.gain.setValueAtTime(0.32 * vol, now);
-      g.gain.exponentialRampToValueAtTime(0.0001, now + 0.22);
     }
-
-    osc.connect(g);
-    g.connect(this.masterGain);
-    osc.start(now);
-    osc.stop(now + 0.23);
-  }
-
-  private playSynthBreak(layer: LayerKey, vol: number) {
-    if (!this.ctx || !this.masterGain || this.activeVoices >= MAX_SIMULTANEOUS_VOICES) return;
-    const ctx = this.ctx;
-    const now = ctx.currentTime;
-    const p = this.randomPitch();
-    this.trackVoice(0.35);
-
-    if (layer === "glass") {
-      this.playNoiseBurst(0.16, "highpass", 3600 * p, 1.5, 0.34 * vol);
-      [2150, 2790, 3420].forEach((f, idx) => {
-        const o = ctx.createOscillator();
-        const g = ctx.createGain();
-        o.type = "sine";
-        o.frequency.setValueAtTime(f * p, now + idx * 0.015);
-        g.gain.setValueAtTime(0.14 * vol, now + idx * 0.015);
-        g.gain.exponentialRampToValueAtTime(0.0001, now + 0.18 + idx * 0.02);
-        o.connect(g);
-        g.connect(this.masterGain!);
-        o.start(now + idx * 0.015);
-        o.stop(now + 0.22 + idx * 0.02);
-      });
-    } else if (layer === "ice") {
-      this.playNoiseBurst(0.2, "bandpass", 2400 * p, 2.0, 0.36 * vol);
-      const o = ctx.createOscillator();
-      const g = ctx.createGain();
-      o.type = "triangle";
-      o.frequency.setValueAtTime(1420 * p, now);
-      o.frequency.exponentialRampToValueAtTime(420 * p, now + 0.18);
-      g.gain.setValueAtTime(0.22 * vol, now);
-      g.gain.exponentialRampToValueAtTime(0.0001, now + 0.2);
-      o.connect(g);
-      g.connect(this.masterGain);
-      o.start(now);
-      o.stop(now + 0.21);
-    } else if (layer === "stone") {
-      this.playNoiseBurst(0.24, "lowpass", 780 * p, 0.9, 0.42 * vol);
-      const o = ctx.createOscillator();
-      const g = ctx.createGain();
-      o.type = "sine";
-      o.frequency.setValueAtTime(150 * p, now);
-      o.frequency.exponentialRampToValueAtTime(48 * p, now + 0.2);
-      g.gain.setValueAtTime(0.45 * vol, now);
-      g.gain.exponentialRampToValueAtTime(0.0001, now + 0.22);
-      o.connect(g);
-      g.connect(this.masterGain);
-      o.start(now);
-      o.stop(now + 0.23);
-    } else if (layer === "metal") {
-      this.playNoiseBurst(0.15, "bandpass", 4200 * p, 3.0, 0.28 * vol);
-      [620, 935, 1390].forEach((f) => {
-        const o = ctx.createOscillator();
-        const g = ctx.createGain();
-        o.type = "sawtooth";
-        o.frequency.setValueAtTime(f * p, now);
-        const flt = ctx.createBiquadFilter();
-        flt.type = "bandpass";
-        flt.frequency.value = f * 1.4;
-        flt.Q.value = 5;
-        g.gain.setValueAtTime(0.18 * vol, now);
-        g.gain.exponentialRampToValueAtTime(0.0001, now + 0.28);
-        o.connect(flt);
-        flt.connect(g);
-        g.connect(this.masterGain!);
-        o.start(now);
-        o.stop(now + 0.3);
-      });
-    } else {
-      // Crystal shimmer shatter
-      [880, 1174.66, 1567.98, 2093].forEach((f, idx) => {
-        const o = ctx.createOscillator();
-        const g = ctx.createGain();
-        o.type = "sine";
-        o.frequency.setValueAtTime(f * p, now + idx * 0.02);
-        g.gain.setValueAtTime(0.14 * vol, now + idx * 0.02);
-        g.gain.exponentialRampToValueAtTime(0.0001, now + 0.32 + idx * 0.02);
-        o.connect(g);
-        g.connect(this.masterGain!);
-        o.start(now + idx * 0.02);
-        o.stop(now + 0.35 + idx * 0.02);
-      });
+    if (slotKey.endsWith("_break")) {
+      this.synthBreak(ctx, master, slotKey.replace("_break", "") as LayerKey, variantIdx, vol, pitch);
+      return;
     }
-  }
-
-  private playLowRumble(duration: number) {
-    if (!this.ctx || !this.masterGain) return;
-    const ctx = this.ctx;
-    const now = ctx.currentTime;
-    const o = ctx.createOscillator();
-    const g = ctx.createGain();
-    o.type = "sine";
-    o.frequency.setValueAtTime(76, now);
-    o.frequency.exponentialRampToValueAtTime(38, now + duration);
-    g.gain.setValueAtTime(0.32, now);
-    g.gain.exponentialRampToValueAtTime(0.0001, now + duration);
-    o.connect(g);
-    g.connect(this.masterGain);
-    o.start(now);
-    o.stop(now + duration + 0.02);
-  }
-
-  private playSynthCollapse(layer: LayerKey) {
-    this.playSynthBreak(layer, 1.0);
-    window.setTimeout(() => this.playSynthBreak(layer, 0.72), 90);
-    window.setTimeout(() => this.playSynthBreak(layer, 0.5), 190);
-  }
-
-  private playSynthCoreReveal() {
-    if (!this.ctx || !this.masterGain) return;
-    const ctx = this.ctx;
-    const now = ctx.currentTime;
-    // Warm rising golden chord over 3.8s
-    const chord = [196, 293.66, 392, 493.88, 587.33, 783.99];
-    chord.forEach((freq, i) => {
-      const o = ctx.createOscillator();
-      const g = ctx.createGain();
-      o.type = i < 2 ? "sine" : "triangle";
-      o.frequency.setValueAtTime(freq * 0.98, now);
-      o.frequency.exponentialRampToValueAtTime(freq, now + 1.8);
-      g.gain.setValueAtTime(0.0001, now);
-      g.gain.exponentialRampToValueAtTime(0.11, now + 1.4 + i * 0.1);
-      g.gain.exponentialRampToValueAtTime(0.0001, now + 3.9);
-      o.connect(g);
-      g.connect(this.masterGain!);
-      o.start(now);
-      o.stop(now + 4.0);
-    });
-  }
-
-  private playSynthForSlot(slotKey: string, vol: number) {
     if (slotKey.endsWith("_collapse")) {
-      this.playCollapse(slotKey.split("_")[0] as LayerKey);
+      this.synthCollapse(ctx, master, slotKey.replace("_collapse", "") as LayerKey, variantIdx, vol, pitch);
       return;
     }
-    if (slotKey.includes("_break_")) {
-      this.playSynthBreak(slotKey.split("_")[0] as LayerKey, vol);
-      return;
-    }
-    if (slotKey.includes("_tap_")) {
-      this.playSynthTap(slotKey.split("_")[0] as LayerKey, vol);
-      return;
-    }
-    if (slotKey === "core_reveal") {
-      this.playSynthCoreReveal();
-      return;
-    }
-    if (!this.ctx || !this.masterGain) return;
-    const ctx = this.ctx;
-    const now = ctx.currentTime;
-    if (slotKey === "graffiti_stroke") {
-      this.playNoiseBurst(0.14, "bandpass", 1500, 1.1, 0.16 * vol);
+    if (slotKey.endsWith("_ambient_loop")) {
+      this.synthAmbientPreview(ctx, master, slotKey.replace("_ambient_loop", "") as LayerKey, vol);
       return;
     }
     if (slotKey === "paint_dab") {
-      this.trackVoice(0.12);
-      const p = this.randomPitch();
-      const o = ctx.createOscillator();
+      this.synthBrushPreview(ctx, master, variantIdx, vol, pitch);
+      return;
+    }
+    this.synthEvent(ctx, master, slotKey, variantIdx, vol, pitch);
+  }
+
+  private synthTap(
+    ctx: AudioContext,
+    dest: AudioNode,
+    layer: LayerKey,
+    v: number,
+    vol: number,
+    pitch: number
+  ) {
+    const now = ctx.currentTime;
+    const vDetune = [0.94, 1.0, 1.06, 1.13][v % 4];
+    const p = pitch * vDetune;
+    this.trackVoice(0.18);
+
+    if (layer === "glass") {
+      const f = [1520, 1740, 1980, 2240][v % 4] * p;
+      const osc = ctx.createOscillator();
+      const osc2 = ctx.createOscillator();
+      osc.type = "sine";
+      osc2.type = v % 2 === 0 ? "triangle" : "sine";
+      osc.frequency.setValueAtTime(f, now);
+      osc2.frequency.setValueAtTime(f * (1.48 + (v % 3) * 0.08), now);
+
       const g = ctx.createGain();
-      o.type = "sine";
-      o.frequency.setValueAtTime(520 * p, now);
-      o.frequency.exponentialRampToValueAtTime(780 * p, now + 0.065);
+      g.gain.setValueAtTime(0.0001, now);
+      g.gain.linearRampToValueAtTime(0.24 * vol, now + 0.003);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + 0.11);
+
+      osc.connect(g);
+      osc2.connect(g);
+      g.connect(dest);
+      osc.start(now);
+      osc2.start(now);
+      osc.stop(now + 0.12);
+      osc2.stop(now + 0.12);
+      return;
+    }
+
+    if (layer === "ice") {
+      const f = [980, 1140, 1280, 860][v % 4] * p;
+      const osc = ctx.createOscillator();
+      osc.type = "triangle";
+      osc.frequency.setValueAtTime(f, now);
+      osc.frequency.exponentialRampToValueAtTime(f * 0.65, now + 0.085);
+
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.0001, now);
+      g.gain.linearRampToValueAtTime(0.22 * vol, now + 0.003);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + 0.095);
+
+      osc.connect(g);
+      g.connect(dest);
+      osc.start(now);
+      osc.stop(now + 0.1);
+      this.burstNoise(ctx, dest, 3200 + v * 350, 0.045, 0.11 * vol);
+      return;
+    }
+
+    if (layer === "stone") {
+      const f = [195, 225, 175, 245][v % 4] * p;
+      const osc = ctx.createOscillator();
+      osc.type = "triangle";
+      osc.frequency.setValueAtTime(f, now);
+      osc.frequency.exponentialRampToValueAtTime(68 * p, now + 0.085);
+
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.0001, now);
+      g.gain.linearRampToValueAtTime(0.32 * vol, now + 0.004);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + 0.095);
+
+      osc.connect(g);
+      g.connect(dest);
+      osc.start(now);
+      osc.stop(now + 0.1);
+      this.burstNoise(ctx, dest, 760 + v * 120, 0.055, 0.16 * vol);
+      return;
+    }
+
+    if (layer === "metal") {
+      const base = [430, 495, 555, 395][v % 4] * p;
+      const ratios = [1, 1.54, 2.28];
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.0001, now);
+      g.gain.linearRampToValueAtTime(0.18 * vol, now + 0.002);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + 0.19);
+      g.connect(dest);
+      for (const r of ratios) {
+        const osc = ctx.createOscillator();
+        osc.type = r === 1 ? "triangle" : "sine";
+        osc.frequency.setValueAtTime(base * r, now);
+        osc.connect(g);
+        osc.start(now);
+        osc.stop(now + 0.2);
+      }
+      return;
+    }
+
+    const f = [1180, 1340, 1510, 1680][v % 4] * p;
+    const osc = ctx.createOscillator();
+    const osc2 = ctx.createOscillator();
+    osc.type = "sine";
+    osc2.type = "sine";
+    osc.frequency.setValueAtTime(f, now);
+    osc2.frequency.setValueAtTime(f * 1.5, now);
+
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, now);
+    g.gain.linearRampToValueAtTime(0.22 * vol, now + 0.004);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + 0.17);
+    osc.connect(g);
+    osc2.connect(g);
+    g.connect(dest);
+    osc.start(now);
+    osc2.start(now);
+    osc.stop(now + 0.18);
+    osc2.stop(now + 0.18);
+  }
+
+  private synthBreak(
+    ctx: AudioContext,
+    dest: AudioNode,
+    layer: LayerKey,
+    v: number,
+    vol: number,
+    pitch: number
+  ) {
+    const now = ctx.currentTime;
+    const vScale = [0.93, 1.0, 1.07, 1.14][v % 4] * pitch;
+    this.trackVoice(0.32);
+
+    if (layer === "glass") {
+      this.burstNoise(ctx, dest, 4600 * vScale, 0.15, 0.22 * vol);
+      [1900, 2480, 3100].forEach((f, idx) => {
+        const osc = ctx.createOscillator();
+        osc.type = "sine";
+        osc.frequency.setValueAtTime(f * vScale, now + idx * 0.018);
+        const g = ctx.createGain();
+        g.gain.setValueAtTime(0.14 * vol, now + idx * 0.018);
+        g.gain.exponentialRampToValueAtTime(0.0001, now + idx * 0.018 + 0.14);
+        osc.connect(g);
+        g.connect(dest);
+        osc.start(now + idx * 0.018);
+        osc.stop(now + idx * 0.018 + 0.15);
+      });
+      return;
+    }
+
+    if (layer === "ice") {
+      this.burstNoise(ctx, dest, 2800 * vScale, 0.17, 0.24 * vol);
+      const osc = ctx.createOscillator();
+      osc.type = "sawtooth";
+      osc.frequency.setValueAtTime(920 * vScale, now);
+      osc.frequency.exponentialRampToValueAtTime(280 * vScale, now + 0.14);
+      const filter = ctx.createBiquadFilter();
+      filter.type = "bandpass";
+      filter.frequency.value = 1800 * vScale;
+      const g = ctx.createGain();
       g.gain.setValueAtTime(0.18 * vol, now);
-      g.gain.exponentialRampToValueAtTime(0.0001, now + 0.085);
-      o.connect(g);
-      g.connect(this.masterGain);
-      o.start(now);
-      o.stop(now + 0.09);
-      this.playNoiseBurst(0.055, "bandpass", 2200 * p, 1.4, 0.1 * vol);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + 0.16);
+      osc.connect(filter);
+      filter.connect(g);
+      g.connect(dest);
+      osc.start(now);
+      osc.stop(now + 0.17);
       return;
     }
-    if (slotKey === "chisel_activate") {
-      this.trackVoice(0.26);
-      this.playNoiseBurst(0.09, "highpass", 3400, 2.2, 0.18 * vol);
-      [980, 1480].forEach((f, idx) => {
-        const o = ctx.createOscillator();
-        const g = ctx.createGain();
-        o.type = "triangle";
-        o.frequency.setValueAtTime(f, now + idx * 0.04);
-        o.frequency.exponentialRampToValueAtTime(f * 1.18, now + idx * 0.04 + 0.16);
-        g.gain.setValueAtTime(0.2 * vol, now + idx * 0.04);
-        g.gain.exponentialRampToValueAtTime(0.0001, now + idx * 0.04 + 0.2);
-        o.connect(g);
-        g.connect(this.masterGain!);
-        o.start(now + idx * 0.04);
-        o.stop(now + idx * 0.04 + 0.22);
-      });
-      return;
-    }
-    if (slotKey === "shockwave_hit") {
-      this.trackVoice(0.45);
-      const sub = ctx.createOscillator();
-      const sg = ctx.createGain();
-      sub.type = "sine";
-      sub.frequency.setValueAtTime(165, now);
-      sub.frequency.exponentialRampToValueAtTime(38, now + 0.38);
-      sg.gain.setValueAtTime(0.45 * vol, now);
-      sg.gain.exponentialRampToValueAtTime(0.0001, now + 0.4);
-      sub.connect(sg);
-      sg.connect(this.masterGain);
-      sub.start(now);
-      sub.stop(now + 0.42);
-      this.playNoiseBurst(0.22, "bandpass", 1200, 1.3, 0.28 * vol);
-      return;
-    }
-    if (slotKey === "stamp_placed") {
-      this.trackVoice(0.32);
-      const thud = ctx.createOscillator();
-      const tg = ctx.createGain();
-      thud.type = "sine";
-      thud.frequency.setValueAtTime(210, now);
-      thud.frequency.exponentialRampToValueAtTime(84, now + 0.1);
-      tg.gain.setValueAtTime(0.3 * vol, now);
-      tg.gain.exponentialRampToValueAtTime(0.0001, now + 0.12);
-      thud.connect(tg);
-      tg.connect(this.masterGain);
-      thud.start(now);
-      thud.stop(now + 0.13);
-      [587.33, 880].forEach((f, idx) => {
-        const o = ctx.createOscillator();
-        const g = ctx.createGain();
-        o.type = "sine";
-        o.frequency.setValueAtTime(f, now + 0.06 + idx * 0.06);
-        g.gain.setValueAtTime(0.16 * vol, now + 0.06 + idx * 0.06);
-        g.gain.exponentialRampToValueAtTime(0.0001, now + 0.24 + idx * 0.06);
-        o.connect(g);
-        g.connect(this.masterGain!);
-        o.start(now + 0.06 + idx * 0.06);
-        o.stop(now + 0.26 + idx * 0.06);
-      });
-      return;
-    }
-    if (slotKey === "kind_link_opened") {
-      this.trackVoice(0.55);
-      [523.25, 659.25, 783.99, 1046.5].forEach((f, idx) => {
-        const o = ctx.createOscillator();
-        const g = ctx.createGain();
-        o.type = "triangle";
-        o.frequency.setValueAtTime(f, now + idx * 0.075);
-        g.gain.setValueAtTime(0.17 * vol, now + idx * 0.075);
-        g.gain.exponentialRampToValueAtTime(0.0001, now + idx * 0.075 + 0.34);
-        o.connect(g);
-        g.connect(this.masterGain!);
-        o.start(now + idx * 0.075);
-        o.stop(now + idx * 0.075 + 0.36);
-      });
-      return;
-    }
-    if (slotKey === "layer_revealed") {
-      this.trackVoice(0.75);
-      [293.66, 440, 587.33, 880].forEach((f, idx) => {
-        const o = ctx.createOscillator();
-        const g = ctx.createGain();
-        o.type = "sine";
-        o.frequency.setValueAtTime(f * 0.96, now + idx * 0.06);
-        o.frequency.exponentialRampToValueAtTime(f, now + idx * 0.06 + 0.45);
-        g.gain.setValueAtTime(0.0001, now + idx * 0.06);
-        g.gain.exponentialRampToValueAtTime(0.15 * vol, now + idx * 0.06 + 0.14);
-        g.gain.exponentialRampToValueAtTime(0.0001, now + idx * 0.06 + 0.65);
-        o.connect(g);
-        g.connect(this.masterGain!);
-        o.start(now + idx * 0.06);
-        o.stop(now + idx * 0.06 + 0.7);
-      });
-      return;
-    }
-    const notes =
-      slotKey === "surge_start"
-        ? [330, 440, 659.25, 880]
-        : slotKey === "workshop_success" || slotKey === "powerup_buy"
-        ? [523.25, 659.25, 783.99]
-        : [740];
-    notes.forEach((f, idx) => {
-      const o = ctx.createOscillator();
+
+    if (layer === "stone") {
+      this.burstNoise(ctx, dest, 540 * vScale, 0.22, 0.28 * vol);
+      const osc = ctx.createOscillator();
+      osc.type = "triangle";
+      osc.frequency.setValueAtTime(160 * vScale, now);
+      osc.frequency.exponentialRampToValueAtTime(48, now + 0.18);
       const g = ctx.createGain();
-      o.type = "sine";
-      o.frequency.setValueAtTime(f, now + idx * 0.06);
-      g.gain.setValueAtTime(0.18 * vol, now + idx * 0.06);
-      g.gain.exponentialRampToValueAtTime(0.0001, now + idx * 0.06 + 0.18);
-      o.connect(g);
-      g.connect(this.masterGain!);
-      o.start(now + idx * 0.06);
-      o.stop(now + idx * 0.06 + 0.2);
+      g.gain.setValueAtTime(0.32 * vol, now);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + 0.2);
+      osc.connect(g);
+      g.connect(dest);
+      osc.start(now);
+      osc.stop(now + 0.21);
+      return;
+    }
+
+    if (layer === "metal") {
+      this.burstNoise(ctx, dest, 1800 * vScale, 0.14, 0.2 * vol);
+      [340, 560, 890].forEach((f) => {
+        const osc = ctx.createOscillator();
+        osc.type = "triangle";
+        osc.frequency.setValueAtTime(f * vScale, now);
+        osc.frequency.exponentialRampToValueAtTime(f * 0.85 * vScale, now + 0.26);
+        const g = ctx.createGain();
+        g.gain.setValueAtTime(0.13 * vol, now);
+        g.gain.exponentialRampToValueAtTime(0.0001, now + 0.28);
+        osc.connect(g);
+        g.connect(dest);
+        osc.start(now);
+        osc.stop(now + 0.29);
+      });
+      return;
+    }
+
+    this.burstNoise(ctx, dest, 3800 * vScale, 0.15, 0.16 * vol);
+    [1046.5, 1318.5, 1568, 2093].forEach((f, idx) => {
+      const osc = ctx.createOscillator();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(f * vScale, now + idx * 0.022);
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.14 * vol, now + idx * 0.022);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + idx * 0.022 + 0.25);
+      osc.connect(g);
+      g.connect(dest);
+      osc.start(now + idx * 0.022);
+      osc.stop(now + idx * 0.022 + 0.26);
     });
+  }
+
+  private synthCollapse(
+    ctx: AudioContext,
+    dest: AudioNode,
+    layer: LayerKey,
+    v: number,
+    vol: number,
+    pitch: number
+  ) {
+    const now = ctx.currentTime;
+    const shift = (v % 2 === 0 ? 1 : 1.05) * pitch;
+    this.trackVoice(0.55);
+    this.burstNoise(ctx, dest, layer === "stone" ? 600 : 2600, 0.45, 0.28 * vol);
+    const sub = ctx.createOscillator();
+    sub.type = "sine";
+    sub.frequency.setValueAtTime(140 * shift, now);
+    sub.frequency.exponentialRampToValueAtTime(42, now + 0.48);
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.32 * vol, now);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + 0.52);
+    sub.connect(g);
+    g.connect(dest);
+    sub.start(now);
+    sub.stop(now + 0.54);
+  }
+
+  private synthAmbientPreview(
+    ctx: AudioContext,
+    dest: AudioNode,
+    layer: LayerKey,
+    vol: number
+  ) {
+    const now = ctx.currentTime;
+    const freqMap: Record<LayerKey, number> = {
+      glass: 220,
+      ice: 196,
+      stone: 98,
+      metal: 130.8,
+      crystal: 261.6,
+      core: 174.6,
+    };
+    this.trackVoice(0.7);
+    const osc = ctx.createOscillator();
+    osc.type = "sine";
+    osc.frequency.value = freqMap[layer] ?? 220;
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, now);
+    g.gain.linearRampToValueAtTime(0.14 * LOOP_ATTENUATION_LINEAR * vol, now + 0.08);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + 0.65);
+    osc.connect(g);
+    g.connect(dest);
+    osc.start(now);
+    osc.stop(now + 0.68);
+  }
+
+  private synthBrushPreview(
+    ctx: AudioContext,
+    dest: AudioNode,
+    v: number,
+    vol: number,
+    pitch: number
+  ) {
+    if (!this.brushLoopBuffer) return;
+    const now = ctx.currentTime;
+    this.trackVoice(0.45);
+    const src = ctx.createBufferSource();
+    src.buffer = this.brushLoopBuffer;
+    src.playbackRate.value = pitch * (0.95 + (v % 3) * 0.05);
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, now);
+    g.gain.linearRampToValueAtTime(vol * 0.8, now + 0.04);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + 0.42);
+    src.connect(g);
+    g.connect(dest);
+    src.start(now);
+    src.stop(now + 0.44);
+  }
+
+  private synthEvent(
+    ctx: AudioContext,
+    dest: AudioNode,
+    slotKey: string,
+    v: number,
+    vol: number,
+    pitch: number
+  ) {
+    const now = ctx.currentTime;
+    const p = pitch * (v % 2 === 0 ? 1 : 1.04);
+    this.trackVoice(0.45);
+
+    if (slotKey === "core_reveal") {
+      [261.63, 329.63, 392, 523.25, 659.25].forEach((f, idx) => {
+        const osc = ctx.createOscillator();
+        osc.type = "triangle";
+        osc.frequency.setValueAtTime(f * p, now + idx * 0.07);
+        const g = ctx.createGain();
+        g.gain.setValueAtTime(0.0001, now + idx * 0.07);
+        g.gain.linearRampToValueAtTime(0.16 * vol, now + idx * 0.07 + 0.05);
+        g.gain.exponentialRampToValueAtTime(0.0001, now + idx * 0.07 + 1.1);
+        osc.connect(g);
+        g.connect(dest);
+        osc.start(now + idx * 0.07);
+        osc.stop(now + idx * 0.07 + 1.15);
+      });
+      return;
+    }
+
+    if (slotKey === "shockwave_hit") {
+      this.burstNoise(ctx, dest, 480 * p, 0.25, 0.26 * vol);
+      const osc = ctx.createOscillator();
+      osc.type = "sawtooth";
+      osc.frequency.setValueAtTime(240 * p, now);
+      osc.frequency.exponentialRampToValueAtTime(48, now + 0.28);
+      const lp = ctx.createBiquadFilter();
+      lp.type = "lowpass";
+      lp.frequency.value = 600;
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.28 * vol, now);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + 0.3);
+      osc.connect(lp);
+      lp.connect(g);
+      g.connect(dest);
+      osc.start(now);
+      osc.stop(now + 0.32);
+      return;
+    }
+
+    if (slotKey === "chisel_activate") {
+      const osc = ctx.createOscillator();
+      osc.type = "triangle";
+      osc.frequency.setValueAtTime(760 * p, now);
+      osc.frequency.exponentialRampToValueAtTime(1420 * p, now + 0.09);
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.24 * vol, now);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + 0.14);
+      osc.connect(g);
+      g.connect(dest);
+      osc.start(now);
+      osc.stop(now + 0.15);
+      return;
+    }
+
+    if (slotKey === "surge_start") {
+      [330, 440, 554.37, 659.25].forEach((f, idx) => {
+        const osc = ctx.createOscillator();
+        osc.type = "sine";
+        osc.frequency.setValueAtTime(f * p, now + idx * 0.055);
+        const g = ctx.createGain();
+        g.gain.setValueAtTime(0.18 * vol, now + idx * 0.055);
+        g.gain.exponentialRampToValueAtTime(0.0001, now + idx * 0.055 + 0.35);
+        osc.connect(g);
+        g.connect(dest);
+        osc.start(now + idx * 0.055);
+        osc.stop(now + idx * 0.055 + 0.36);
+      });
+      return;
+    }
+
+    if (slotKey === "stamp_placed") {
+      const osc = ctx.createOscillator();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(220 * p, now);
+      osc.frequency.exponentialRampToValueAtTime(95, now + 0.08);
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.28 * vol, now);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + 0.11);
+      osc.connect(g);
+      g.connect(dest);
+      osc.start(now);
+      osc.stop(now + 0.12);
+      return;
+    }
+
+    if (slotKey === "workshop_success" || slotKey === "kind_link_opened" || slotKey === "powerup_buy") {
+      const chord = slotKey === "powerup_buy" ? [440, 554.37, 659.25] : [523.25, 659.25, 783.99];
+      chord.forEach((f, idx) => {
+        const osc = ctx.createOscillator();
+        osc.type = "sine";
+        osc.frequency.setValueAtTime(f * p, now + idx * 0.05);
+        const g = ctx.createGain();
+        g.gain.setValueAtTime(0.17 * vol, now + idx * 0.05);
+        g.gain.exponentialRampToValueAtTime(0.0001, now + idx * 0.05 + 0.24);
+        osc.connect(g);
+        g.connect(dest);
+        osc.start(now + idx * 0.05);
+        osc.stop(now + idx * 0.05 + 0.25);
+      });
+      return;
+    }
+
+    if (slotKey === "layer_revealed") {
+      [293.66, 440, 587.33].forEach((f, idx) => {
+        const osc = ctx.createOscillator();
+        osc.type = "triangle";
+        osc.frequency.setValueAtTime(f * p, now + idx * 0.07);
+        const g = ctx.createGain();
+        g.gain.setValueAtTime(0.18 * vol, now + idx * 0.07);
+        g.gain.exponentialRampToValueAtTime(0.0001, now + idx * 0.07 + 0.45);
+        osc.connect(g);
+        g.connect(dest);
+        osc.start(now + idx * 0.07);
+        osc.stop(now + idx * 0.07 + 0.46);
+      });
+      return;
+    }
+
+    const osc = ctx.createOscillator();
+    osc.type = "sine";
+    osc.frequency.setValueAtTime((720 + (v % 3) * 70) * p, now);
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.14 * vol, now);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + 0.045);
+    osc.connect(g);
+    g.connect(dest);
+    osc.start(now);
+    osc.stop(now + 0.05);
+  }
+
+  private burstNoise(
+    ctx: AudioContext,
+    dest: AudioNode,
+    freq: number,
+    duration: number,
+    gainPeak: number
+  ) {
+    if (!this.noiseBuffer) return;
+    const now = ctx.currentTime;
+    const src = ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+
+    const filter = ctx.createBiquadFilter();
+    filter.type = "bandpass";
+    filter.frequency.value = clamp(freq, 120, 12000);
+    filter.Q.value = 1.4;
+
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(gainPeak, now);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + duration);
+
+    src.connect(filter);
+    filter.connect(g);
+    g.connect(dest);
+    src.start(now, Math.random() * 0.5, duration + 0.02);
   }
 }
 
-export const soundEngine = new StrataSoundEngine();
+export const soundEngine = new SharSoundEngine();

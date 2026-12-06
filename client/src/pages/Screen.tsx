@@ -18,9 +18,9 @@ import {
   TOTAL_SHELL_CELLS,
   base64ToUint8,
   countRemainingInLayer,
-  createEmptyGraffiti,
   createInitialCellHp,
   formatGbpSymbol,
+  type DrawStrokeItem,
 } from "@shared/strata";
 import {
   SphereCanvas,
@@ -78,13 +78,14 @@ interface ScreenState {
 export default function Screen() {
   const sphereRef = useRef<SphereCanvasHandle | null>(null);
   const cellHpRef = useRef<Uint8Array>(createInitialCellHp([1, 2, 3, 4, 5]));
-  const graffitiRef = useRef<Uint8Array>(createEmptyGraffiti());
   const activeStampsRef = useRef<ActiveStampInfo[]>([]);
+  const strokeByIdRef = useRef<Map<number, DrawStrokeItem>>(new Map());
+  const strokesByCellRef = useRef<Map<number, DrawStrokeItem[]>>(new Map());
   const versionRef = useRef<number>(0);
   const roundIdRef = useRef<number>(0);
   const prevLayerRef = useRef<number>(0);
   const revealedRoundIdRef = useRef<number>(0);
-  const lastPaintEventIdRef = useRef<number>(0);
+  const lastDrawEventIdRef = useRef<number>(0);
 
   const [state, setState] = useState<ScreenState | null>(null);
   const [layerRemaining, setLayerRemaining] = useState(SHELL_LAYERS[0].cellCount);
@@ -92,8 +93,7 @@ export default function Screen() {
   const [soundEnabled, setSoundEnabled] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [showCoreCinematic, setShowCoreCinematic] = useState(false);
-  const [paintCredit, setPaintCredit] = useState<string | null>(null);
-  const [liteMode, setLiteMode] = useState<boolean>(() => getStoredPrefs().liteMode);
+  const [drawCredit, setDrawCredit] = useState<string | null>(null);
   const [reducedMotion] = useState<boolean>(() => {
     const stored = getStoredPrefs().reducedMotion;
     if (stored) return true;
@@ -108,7 +108,6 @@ export default function Screen() {
   const shortUrl =
     typeof window !== "undefined" ? window.location.host : "shar";
 
-  // Generate large crisp QR code pointing to /
   useEffect(() => {
     QRCode.toDataURL(publicPlayUrl, {
       width: 320,
@@ -119,10 +118,9 @@ export default function Screen() {
       .catch(() => {});
   }, [publicPlayUrl]);
 
-  // Keep /screen sound quieter than phones and gated behind "Enable sound"
   useEffect(() => {
     soundEngine.setMuted(!soundEnabled);
-    soundEngine.setMasterVolume(0.34);
+    soundEngine.setMasterVolume(0.36);
   }, [soundEnabled]);
 
   useEffect(() => {
@@ -131,10 +129,20 @@ export default function Screen() {
     return () => document.removeEventListener("fullscreenchange", onFsChange);
   }, []);
 
-  // Poll every 500 ms
   useEffect(() => {
     let cancelled = false;
     let timer: number | null = null;
+
+    const rebuildStrokes = () => {
+      const map = new Map<number, DrawStrokeItem[]>();
+      strokeByIdRef.current.forEach((st) => {
+        if (st.erased) return;
+        const arr = map.get(st.cellIndex);
+        if (arr) arr.push(st);
+        else map.set(st.cellIndex, [st]);
+      });
+      strokesByCellRef.current = map;
+    };
 
     const poll = async () => {
       if (cancelled) return;
@@ -153,19 +161,33 @@ export default function Screen() {
           const r = data.round;
           const sync = data.sync;
 
-          if (sync?.mode === "snapshot" && sync.cellHpB64 && sync.graffitiB64) {
+          let strokesDirty: Set<number> | "all" | null = null;
+
+          if (sync?.mode === "snapshot" && sync.cellHpB64) {
             cellHpRef.current = base64ToUint8(sync.cellHpB64);
-            graffitiRef.current = base64ToUint8(sync.graffitiB64);
+            strokeByIdRef.current.clear();
+            if (Array.isArray(sync.drawStrokes)) {
+              for (const st of sync.drawStrokes as DrawStrokeItem[]) {
+                if (!st.erased) strokeByIdRef.current.set(st.id, st);
+              }
+            }
+            rebuildStrokes();
+            strokesDirty = "all";
           } else if (sync?.mode === "delta") {
             if (Array.isArray(sync.hpChanges)) {
               for (const [idx, val] of sync.hpChanges as [number, number][]) {
                 if (idx >= 0 && idx < TOTAL_SHELL_CELLS) cellHpRef.current[idx] = val;
               }
             }
-            if (Array.isArray(sync.paintChanges)) {
-              for (const [idx, val] of sync.paintChanges as [number, number][]) {
-                if (idx >= 0 && idx < TOTAL_SHELL_CELLS) graffitiRef.current[idx] = val;
+            if (Array.isArray(sync.drawStrokeChanges) && sync.drawStrokeChanges.length > 0) {
+              const dirty = new Set<number>();
+              for (const st of sync.drawStrokeChanges as DrawStrokeItem[]) {
+                dirty.add(st.cellIndex);
+                if (st.erased) strokeByIdRef.current.delete(st.id);
+                else strokeByIdRef.current.set(st.id, st);
               }
+              rebuildStrokes();
+              strokesDirty = dirty;
             }
           }
 
@@ -205,7 +227,6 @@ export default function Screen() {
 
           sphereRef.current?.syncState(
             cellHpRef.current,
-            graffitiRef.current,
             r.layerMaxHp,
             r.currentLayer,
             r.coreHp,
@@ -213,6 +234,9 @@ export default function Screen() {
             true,
             activeStampsRef.current
           );
+          if (strokesDirty) {
+            sphereRef.current?.syncDrawStrokes(strokesByCellRef.current, strokesDirty);
+          }
 
           if (r.currentLayer < SHELL_LAYERS.length) {
             setLayerRemaining(countRemainingInLayer(cellHpRef.current, r.currentLayer));
@@ -222,15 +246,14 @@ export default function Screen() {
             setLayerRemaining(0);
           }
 
-          // Check latest paint event for "Painted by <nickname>" credit
           const events = (data.screen?.events || []) as ScreenEvent[];
-          const latestPaint = events.find((e) => e.kind === "paint");
-          if (latestPaint && latestPaint.id > lastPaintEventIdRef.current) {
-            if (lastPaintEventIdRef.current > 0 && latestPaint.actorNickname) {
-              setPaintCredit(`Painted by ${latestPaint.actorNickname}`);
-              window.setTimeout(() => setPaintCredit(null), 4000);
+          const latestDraw = events.find((e) => e.kind === "paint" || e.kind === "draw");
+          if (latestDraw && latestDraw.id > lastDrawEventIdRef.current) {
+            if (lastDrawEventIdRef.current > 0 && latestDraw.actorNickname) {
+              setDrawCredit(`Drawn by ${latestDraw.actorNickname}`);
+              window.setTimeout(() => setDrawCredit(null), 4000);
             }
-            lastPaintEventIdRef.current = latestPaint.id;
+            lastDrawEventIdRef.current = latestDraw.id;
           }
 
           setState(data as ScreenState);
@@ -279,21 +302,19 @@ export default function Screen() {
 
   return (
     <div className="relative w-screen h-screen overflow-hidden select-none text-slate-100 bg-[#060910]">
-      {/* Central Slowly Rotating Sphere with Layer-Shifting Backdrop */}
+      {/* Central Slowly Rotating Sphere */}
       <div className="absolute inset-0">
         <SphereCanvas
           ref={sphereRef}
           interactive={false}
           screenMode={true}
-          liteMode={liteMode}
           reducedMotion={reducedMotion}
-          onAutoLiteMode={() => setLiteMode(true)}
           surgeActive={(state?.round.surgeRemainingMs ?? 0) > 0}
           finalStretch={currentLayerIdx === 5}
         />
       </div>
 
-      {/* Top Row: Brand, Surge / Final Stretch Banner, Controls */}
+      {/* Top Row */}
       <div className="absolute top-6 inset-x-8 z-20 flex items-start justify-between gap-6">
         <div>
           <div className="flex items-center gap-3">
@@ -302,21 +323,10 @@ export default function Screen() {
             </h1>
             {state?.screen.simOnline && (
               <span className="rounded-full bg-sky-500/20 border border-sky-300/35 px-3 py-1 text-xs font-medium text-sky-200">
-                Crowd sim on
+                Crowd sim
               </span>
             )}
           </div>
-          <p className="text-xs text-slate-400 mt-0.5">
-            Shar means sphere in Russian.
-          </p>
-          <p className="text-sm text-slate-300 mt-1">
-            Break it together. Reach the core.
-          </p>
-          {state?.round.prizeText && (
-            <p className="text-sm text-amber-200/90 mt-1">
-              Prize: {state.round.prizeText}
-            </p>
-          )}
         </div>
 
         {/* Centre Dynamic Banners */}
@@ -324,21 +334,21 @@ export default function Screen() {
           {(state?.round.surgeRemainingMs ?? 0) > 0 && (
             <div className="rounded-full bg-amber-400 text-slate-950 px-6 py-2.5 text-base font-semibold shadow-lg flex items-center gap-2 animate-gentle-pulse">
               <Zap className="w-5 h-5" />
-              Crowd Surge by {state?.round.surgeByNickname || "a player"}
+              Surge · {state?.round.surgeByNickname || "Crowd"}
             </div>
           )}
 
           {currentLayerIdx === 5 && state?.round.status === "active" && (
             <div className="rounded-full bg-amber-500/20 border border-amber-300/50 px-6 py-2 text-base font-medium text-amber-200 tracking-wide animate-gentle-pulse flex items-center gap-2">
               <Sparkles className="w-5 h-5" />
-              Final stretch: the Core is open
+              Core open
             </div>
           )}
 
-          {paintCredit && (
+          {drawCredit && (
             <div className="rounded-full strata-glass px-4 py-1.5 text-sm text-sky-200 flex items-center gap-2">
               <Paintbrush className="w-4 h-4" />
-              {paintCredit}
+              {drawCredit}
             </div>
           )}
         </div>
@@ -358,14 +368,14 @@ export default function Screen() {
             ) : (
               <>
                 <VolumeX className="w-4 h-4 text-slate-400" />
-                Enable sound
+                Sound
               </>
             )}
           </button>
           <button
             type="button"
             onClick={toggleFullscreen}
-            aria-label="Toggle fullscreen"
+            aria-label="Fullscreen"
             className="tap-target rounded-2xl strata-glass hover:bg-white/10 flex items-center justify-center text-slate-200 transition"
           >
             {isFullscreen ? <Minimize2 className="w-5 h-5" /> : <Maximize2 className="w-5 h-5" />}
@@ -373,11 +383,11 @@ export default function Screen() {
         </div>
       </div>
 
-      {/* Left Column: Large Always-Visible QR Code + Online Stats */}
+      {/* Left Column: QR Code + Stats */}
       <div className="absolute left-8 bottom-24 z-20 flex flex-col gap-4 w-64">
         <div className="rounded-3xl strata-glass p-4 border border-white/15 shadow-2xl">
           <p className="text-xs uppercase tracking-widest text-slate-400 text-center mb-2.5">
-            Scan to tap
+            Scan to join
           </p>
           {qrDataUrl ? (
             <img
@@ -404,7 +414,7 @@ export default function Screen() {
             </p>
           </div>
           <div className="rounded-2xl strata-glass px-3.5 py-3">
-            <p className="text-[11px] text-slate-400">Taps / sec</p>
+            <p className="text-[11px] text-slate-400">Taps / s</p>
             <p className="text-2xl font-light text-white tabular-nums mt-0.5">
               {(state?.screen.tapsPerSecond ?? 0).toFixed(1)}
             </p>
@@ -412,9 +422,8 @@ export default function Screen() {
         </div>
       </div>
 
-      {/* Right Column: Layer Progress Ring, Top 5 Excavators, Charity Total, Live Event Ticker */}
+      {/* Right Column: Progress Ring, Charity, Top Players, Activity */}
       <div className="absolute right-8 top-28 bottom-24 z-20 w-80 flex flex-col justify-between gap-3">
-        {/* Progress Ring Card */}
         <div className="rounded-3xl strata-glass p-4 flex items-center gap-4">
           <div className="relative w-20 h-20 shrink-0">
             <svg className="w-20 h-20 -rotate-90" viewBox="0 0 88 88">
@@ -444,62 +453,39 @@ export default function Screen() {
             </span>
           </div>
           <div>
-            <p className="text-xs uppercase tracking-wider text-slate-400">Current layer</p>
             <p className="text-2xl font-light text-white">{currentLayerDef.name}</p>
             <p className="text-xs text-slate-400 tabular-nums mt-0.5">
-              {layerRemaining} {currentLayerIdx === 5 ? "HP left" : "tiles remaining"}
+              {layerRemaining} left
             </p>
           </div>
         </div>
 
-        {/* Charity Total */}
         <div className="rounded-2xl bg-emerald-500/12 border border-emerald-400/25 px-4 py-3 flex items-center justify-between gap-3">
-          <div className="min-w-0">
-            <p className="text-xs text-emerald-300 font-medium flex items-center gap-1.5">
-              <Heart className="w-3.5 h-3.5" />
-              Given so far (demo total)
-            </p>
-            <p className="text-[11px] text-slate-400 truncate mt-0.5">
-              {state?.round.charityName || "A charity chosen by the crowd"}
-            </p>
-          </div>
-          <p className="text-2xl font-semibold text-emerald-200 tabular-nums shrink-0">
-            {formatGbpSymbol(state?.charityTotalPence ?? 0)}
-          </p>
+          <span className="text-xs text-emerald-300 font-medium flex items-center gap-1.5">
+            <Heart className="w-3.5 h-3.5" />
+            {formatGbpSymbol(state?.charityTotalPence ?? 0)} to charity
+          </span>
         </div>
 
-        {/* Top 5 Excavators */}
         <div className="rounded-2xl strata-glass p-4">
-          <p className="text-xs uppercase tracking-wider text-slate-400 mb-2.5">
-            Top excavators
-          </p>
+          <p className="text-xs uppercase tracking-wider text-slate-400 mb-2.5">Top players</p>
           <div className="space-y-1.5">
-            {(state?.screen.topPlayers || []).length === 0 ? (
-              <p className="text-xs text-slate-500">Tap the sphere to lead the board.</p>
-            ) : (
-              state!.screen.topPlayers.map((p, idx) => (
-                <div
-                  key={p.deviceId}
-                  className="flex items-center justify-between text-sm"
-                >
-                  <span className="truncate max-w-[190px] text-slate-200">
-                    <span className="text-slate-500 mr-2 tabular-nums">{idx + 1}.</span>
-                    {p.nickname}
-                  </span>
-                  <span className="text-slate-300 tabular-nums font-medium">
-                    {p.taps.toLocaleString()}
-                  </span>
-                </div>
-              ))
-            )}
+            {(state?.screen.topPlayers || []).map((p, idx) => (
+              <div key={p.deviceId} className="flex items-center justify-between text-sm">
+                <span className="truncate max-w-[190px] text-slate-200">
+                  <span className="text-slate-500 mr-2 tabular-nums">{idx + 1}.</span>
+                  {p.nickname}
+                </span>
+                <span className="text-slate-300 tabular-nums font-medium">
+                  {p.taps.toLocaleString()}
+                </span>
+              </div>
+            ))}
           </div>
         </div>
 
-        {/* Live Event Ticker */}
         <div className="rounded-2xl strata-glass p-4 flex-1 min-h-0 overflow-hidden">
-          <p className="text-xs uppercase tracking-wider text-slate-400 mb-2">
-            Live activity
-          </p>
+          <p className="text-xs uppercase tracking-wider text-slate-400 mb-2">Live</p>
           <div className="space-y-1.5 overflow-hidden">
             {(state?.screen.events || []).slice(0, 5).map((ev) => (
               <p key={ev.id} className="text-xs text-slate-300 truncate">
@@ -510,7 +496,7 @@ export default function Screen() {
         </div>
       </div>
 
-      {/* Bottom Layer Timeline + Mirelo Credit */}
+      {/* Bottom Layer Timeline */}
       <div className="absolute bottom-5 inset-x-8 z-20 flex items-center justify-between gap-6">
         <div className="flex items-center gap-2">
           {ALL_LAYERS.map((l) => {
@@ -532,20 +518,13 @@ export default function Screen() {
             );
           })}
         </div>
-        <p className="text-xs text-slate-500">Sound effects made with Mirelo</p>
       </div>
 
-      {/* Welcome State (before host presses Start) */}
+      {/* Waiting State */}
       {state?.round.status === "waiting" && (
         <div className="absolute inset-0 z-30 flex items-center justify-center bg-black/50 backdrop-blur-xs pointer-events-none">
           <div className="rounded-3xl strata-glass border border-white/15 px-10 py-8 text-center max-w-xl">
-            <p className="text-xs uppercase tracking-[0.25em] text-amber-300 mb-2">
-              Ready to begin
-            </p>
-            <h2 className="text-4xl font-light text-white">Scan the QR code to join</h2>
-            <p className="text-base text-slate-300 mt-3">
-              Everyone taps the same sphere. Waiting for the host to start the round.
-            </p>
+            <h2 className="text-4xl font-light text-white">Scan to join</h2>
           </div>
         </div>
       )}
@@ -568,11 +547,8 @@ export default function Screen() {
               Core reached
             </p>
             <h2 className="text-5xl font-light tracking-tight text-white">
-              {state.round.winner.nickname || "A player"} broke the core
+              {state.round.winner.nickname || "Winner"} broke the core
             </h2>
-            <p className="text-2xl text-amber-200 mt-5 font-light">
-              Prize: {state.round.prizeText}
-            </p>
           </div>
         </div>
       )}

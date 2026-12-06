@@ -4,7 +4,7 @@
     { "path": "/screen", "title": "Shar Big Screen" },
     { "path": "/host", "title": "Shar Host Console" },
     { "path": "/host/sounds", "title": "Shar Sound Slots" },
-    { "path": "/k/:token", "title": "Shar Kind Link" },
+    { "path": "/k/:token", "title": "Shar Link" },
     { "path": "/clips", "title": "Shar Clip Studio" },
     { "path": "/about", "title": "About Shar" }
   ]

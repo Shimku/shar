@@ -10,6 +10,8 @@ import {
   ALL_LAYERS,
   CORE_CELL_INDEX,
   CORE_LAYER,
+  DRAW_INK_PER_TILE_WIDTH,
+  DRAW_TEX_SIZE,
   GRAFFITI_PALETTE,
   SHELL_LAYERS,
   TOTAL_SHELL_CELLS,
@@ -17,6 +19,11 @@ import {
   getGoldbergCell,
   getGoldbergLayerCells,
   getLayerForCell,
+  projectUnitPointToCellUv,
+  type BatchDrawStrokeInput,
+  type BatchEraseOpInput,
+  type DrawBrushSize,
+  type DrawStrokeItem,
 } from "@shared/strata";
 
 export interface ActiveStampInfo {
@@ -30,7 +37,6 @@ export interface ActiveStampInfo {
 export interface SphereCanvasHandle {
   syncState: (
     cellHp: Uint8Array,
-    graffiti: Uint8Array,
     layerMaxHp: number[],
     currentLayer: number,
     coreHp: number,
@@ -38,6 +44,10 @@ export interface SphereCanvasHandle {
     emitRemoteParticles?: boolean,
     activeStamps?: ActiveStampInfo[],
     ignoreRemotePulseCells?: Set<number>
+  ) => void;
+  syncDrawStrokes: (
+    strokesByCell: Map<number, DrawStrokeItem[]>,
+    dirtyCells?: Set<number> | "all"
   ) => void;
   triggerTapImpact: (cellIndex: number, layerIndex: number) => void;
   triggerBreakEffect: (cellIndex: number, layerIndex: number) => void;
@@ -49,26 +59,32 @@ export interface SphereCanvasHandle {
 }
 
 export interface SphereCanvasProps {
+  interactionMode?: "play" | "draw" | "stamp";
+  rotateLock?: boolean;
+  armedTool?: "chisel" | "shockwave" | null;
+  drawColorIdx?: number; // 0 = eraser, 1..16 = palette
+  drawBrushSize?: DrawBrushSize;
+  myDeviceId?: string;
+  getRemainingInk?: () => number;
+  onInkConsume?: (amount: number) => void;
+  onDrawActiveChange?: (active: boolean) => void;
+  onStrokeComplete?: (stroke: BatchDrawStrokeInput) => void;
+  onEraseStroke?: (op: BatchEraseOpInput) => void;
   onCellTap?: (cellIndex: number) => void;
-  onCellPaint?: (cellIndex: number) => void;
-  paintDragEnabled?: boolean;
+  onStampTilePick?: (cellIndex: number) => void;
   interactive?: boolean;
-  liteMode?: boolean;
   reducedMotion?: boolean;
   surgeActive?: boolean;
   finalStretch?: boolean;
   screenMode?: boolean;
-  onAutoLiteMode?: () => void;
   className?: string;
 }
 
 const TEX_WIDTH = 512;
 
-const PALETTE_VEC3: THREE.Vector3[] = [
-  new THREE.Vector3(0, 0, 0),
-  ...GRAFFITI_PALETTE.map(
-    (p) => new THREE.Vector3(p.rgb[0] / 255, p.rgb[1] / 255, p.rgb[2] / 255)
-  ),
+const PALETTE_HEX_BY_IDX: string[] = [
+  "#000000",
+  ...GRAFFITI_PALETTE.map((p) => p.hex),
 ];
 
 const TILE_VERT = /* glsl */ `
@@ -87,14 +103,12 @@ const TILE_VERT = /* glsl */ `
   varying float vDamage;
   varying float vLocalImpact;
   varying float vRemotePulse;
-  varying float vPaintIdx;
 
   void main() {
     vec4 state = texture2D(uTileStateTex, vec2((aLocalIndex + 0.5) / uTexWidth, 0.5));
     float alive = state.r;
 
     if (alive < 0.5) {
-      // Collapse broken tiles off-screen with zero fragment cost
       vNormalWorld = vec3(0.0, 1.0, 0.0);
       vViewDir = vec3(0.0, 0.0, 1.0);
       vLocalUv = vec2(0.0);
@@ -102,7 +116,6 @@ const TILE_VERT = /* glsl */ `
       vDamage = 0.0;
       vLocalImpact = 0.0;
       vRemotePulse = 0.0;
-      vPaintIdx = 0.0;
       gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
       return;
     }
@@ -114,12 +127,11 @@ const TILE_VERT = /* glsl */ `
 
     vLocalImpact = localImp;
     vRemotePulse = remotePls;
-    vPaintIdx = floor(state.a * 255.0 + 0.5);
     vLocalUv = aLocalUv;
     vFaceKind = aFaceKind;
 
-    // Tactile inward press when tapped locally
-    vec3 pos = position - aTileNormal * (localImp * 0.042);
+    // Subtle inward press on local tap
+    vec3 pos = position - aTileNormal * (localImp * 0.028);
 
     vec4 worldPos = modelMatrix * vec4(pos, 1.0);
     vNormalWorld = normalize(mat3(modelMatrix) * normal);
@@ -132,9 +144,7 @@ const TILE_VERT = /* glsl */ `
 const TILE_FRAG = /* glsl */ `
   uniform int uLayerType;
   uniform float uTime;
-  uniform float uLiteMode;
   uniform float uSurge;
-  uniform vec3 uPalette[17];
 
   varying vec3 vNormalWorld;
   varying vec3 vViewDir;
@@ -143,7 +153,6 @@ const TILE_FRAG = /* glsl */ `
   varying float vDamage;
   varying float vLocalImpact;
   varying float vRemotePulse;
-  varying float vPaintIdx;
 
   float hash21(vec2 p) {
     p = fract(p * vec2(123.34, 456.21));
@@ -166,13 +175,6 @@ const TILE_FRAG = /* glsl */ `
     return clamp(mask * reach * (0.5 + dmg * 0.85), 0.0, 1.0);
   }
 
-  vec3 lookupPaint(int idx) {
-    for (int i = 1; i <= 16; i++) {
-      if (i == idx) return uPalette[i];
-    }
-    return vec3(0.0);
-  }
-
   void main() {
     vec3 N = normalize(vNormalWorld);
     vec3 V = normalize(vViewDir);
@@ -193,68 +195,60 @@ const TILE_FRAG = /* glsl */ `
     float spec = 0.0;
 
     if (uLayerType == 0) {
-      // Solid opaque frosted sea-glass ceramic (Curiosity tactile sheen, zero see-through)
-      float frost = hash21(floor(vLocalUv * 24.0)) * 0.045;
+      // Frosted sea-glass ceramic (opaque, smooth faceted shell)
+      float frost = hash21(floor(vLocalUv * 24.0)) * 0.04;
       baseCol = vec3(0.42, 0.78, 0.90) + frost;
-      emissive = vec3(0.14, 0.42, 0.56) * fresnel * (uLiteMode > 0.5 ? 0.35 : 0.85);
-      spec = pow(max(dot(N, H1), 0.0), 68.0) * 0.72;
+      emissive = vec3(0.14, 0.42, 0.56) * fresnel * 0.8;
+      spec = pow(max(dot(N, H1), 0.0), 68.0) * 0.68;
       crackCol = vec3(0.92, 0.99, 1.0);
       pulseTint = vec3(0.68, 0.96, 1.0);
     } else if (uLayerType == 1) {
-      // Ice: solid milky glacial blue-white with crisp internal crystalline facets
+      // Ice: solid glacial blue-white
       baseCol = vec3(0.78, 0.88, 0.96);
-      float internalCrack = crackPattern(vLocalUv * 1.1 + vec2(0.14, -0.1), 0.32) * 0.22;
+      float internalCrack = crackPattern(vLocalUv * 1.1 + vec2(0.14, -0.1), 0.32) * 0.2;
       baseCol = mix(baseCol, vec3(0.52, 0.74, 0.94), internalCrack);
-      emissive = vec3(0.24, 0.46, 0.72) * fresnel * (uLiteMode > 0.5 ? 0.2 : 0.48);
-      spec = pow(max(dot(N, H1), 0.0), 46.0) * 0.52;
+      emissive = vec3(0.24, 0.46, 0.72) * fresnel * 0.45;
+      spec = pow(max(dot(N, H1), 0.0), 46.0) * 0.5;
       crackCol = vec3(0.32, 0.56, 0.82);
       pulseTint = vec3(0.82, 0.95, 1.0);
     } else if (uLayerType == 2) {
-      // Stone: warm limestone grey, tactile matte mineral finish
+      // Stone: matte limestone
       float grain = hash21(floor(vLocalUv * 26.0)) * 0.08 - 0.04;
       baseCol = vec3(0.58, 0.54, 0.49) + grain;
       spec = pow(max(dot(N, H1), 0.0), 10.0) * 0.08;
       crackCol = vec3(0.14, 0.12, 0.10);
-      pulseTint = vec3(0.98, 0.86, 0.65);
+      pulseTint = vec3(0.88, 0.86, 0.82);
     } else if (uLayerType == 3) {
-      // Metal: brushed slate steel with sharp anisotropic highlight
+      // Metal: brushed slate steel
       float brush = sin(vLocalUv.x * 58.0 + vLocalUv.y * 8.0) * 0.032;
       baseCol = vec3(0.35, 0.40, 0.47) + brush;
-      spec = pow(max(dot(N, H1), 0.0), 84.0) * 1.05;
-      emissive = vec3(0.28, 0.40, 0.56) * fresnel * (uLiteMode > 0.5 ? 0.18 : 0.42);
+      spec = pow(max(dot(N, H1), 0.0), 84.0) * 1.0;
+      emissive = vec3(0.28, 0.40, 0.56) * fresnel * 0.4;
       crackCol = vec3(0.08, 0.10, 0.14);
       pulseTint = vec3(0.68, 0.84, 1.0);
     } else {
-      // Crystal: deep faceted amethyst-violet with calm inner luminosity
+      // Crystal: faceted amethyst-violet
       baseCol = vec3(0.42, 0.19, 0.76);
       float pulse = 0.86 + 0.14 * sin(uTime * 2.0);
-      emissive = vec3(0.46, 0.20, 0.86) * (0.22 + fresnel * 0.65) * pulse * (uLiteMode > 0.5 ? 0.45 : 0.95);
-      spec = pow(max(dot(N, H1), 0.0), 58.0) * 0.82;
+      emissive = vec3(0.46, 0.20, 0.86) * (0.22 + fresnel * 0.62) * pulse;
+      spec = pow(max(dot(N, H1), 0.0), 58.0) * 0.8;
       crackCol = vec3(0.94, 0.80, 1.0);
       pulseTint = vec3(0.88, 0.72, 1.0);
     }
 
-    // Apply vivid graffiti colour on top face & bevel (always visible even in Lite mode)
-    int pIdx = int(vPaintIdx + 0.5);
-    if (pIdx >= 1 && pIdx <= 16 && vFaceKind < 0.75) {
-      vec3 pCol = lookupPaint(pIdx);
-      baseCol = mix(baseCol, pCol, vFaceKind < 0.25 ? 0.86 : 0.58);
-    }
-
-    // Subtle Curiosity-style hairline bevel groove & deep recessed sidewall shading
+    // Hairline bevel seam & recessed interior sidewall shading (visible at edges of holes)
     float shadeMult = 1.0;
     if (vFaceKind > 0.75) {
-      shadeMult = 0.46; // recessed interior sidewall
-      spec *= 0.25;
-      emissive *= 0.3;
+      shadeMult = 0.44;
+      spec *= 0.22;
+      emissive *= 0.28;
     } else if (vFaceKind > 0.25) {
-      shadeMult = 0.80; // hairline bevel chamfer
-      spec *= 1.15;
+      shadeMult = 0.88;
+      spec *= 1.08;
     }
 
-    vec3 lit = (baseCol * (0.30 + NdotL1 * 0.70 + NdotL2 * 0.22 + NdotL3 * 0.10) + vec3(spec) + emissive) * shadeMult;
+    vec3 lit = (baseCol * (0.32 + NdotL1 * 0.68 + NdotL2 * 0.20 + NdotL3 * 0.10) + vec3(spec) + emissive) * shadeMult;
 
-    // Damage cracks on top face
     if (vFaceKind < 0.25) {
       float crack = crackPattern(vLocalUv, vDamage);
       if (crack > 0.01) {
@@ -262,37 +256,27 @@ const TILE_FRAG = /* glsl */ `
       }
     }
 
-    // Local tap flash
     if (vLocalImpact > 0.01) {
-      lit += vec3(0.36, 0.44, 0.54) * vLocalImpact;
+      lit += vec3(0.32, 0.40, 0.48) * vLocalImpact;
     }
 
-    // Soft brief luminous pulse from other players live
     if (vRemotePulse > 0.01) {
-      lit += pulseTint * vRemotePulse * (0.38 + fresnel * 0.45);
+      lit += pulseTint * vRemotePulse * (0.34 + fresnel * 0.40);
     }
 
-    // Warm golden rim during Crowd Surge
-    if (uSurge > 0.01 && uLiteMode < 0.5) {
-      lit += vec3(1.0, 0.76, 0.26) * fresnel * 0.42 * uSurge;
+    if (uSurge > 0.01) {
+      lit += vec3(0.95, 0.78, 0.35) * fresnel * 0.36 * uSurge;
     }
 
-    // Strictly opaque output (alpha = 1.0) so inner layers never show through unbroken tiles
     gl_FragColor = vec4(lit, 1.0);
   }
 `;
 
 const STAMP_VERT = /* glsl */ `
   varying vec2 vUv;
-  varying vec3 vNormalWorld;
-  varying vec3 vViewDir;
-
   void main() {
     vUv = uv;
-    vec4 wp = modelMatrix * vec4(position, 1.0);
-    vNormalWorld = normalize(mat3(modelMatrix) * normal);
-    vViewDir = normalize(cameraPosition - wp.xyz);
-    gl_Position = projectionMatrix * viewMatrix * wp;
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
   }
 `;
 
@@ -301,8 +285,6 @@ const STAMP_FRAG = /* glsl */ `
   uniform float uDamage;
 
   varying vec2 vUv;
-  varying vec3 vNormalWorld;
-  varying vec3 vViewDir;
 
   float crackPattern(vec2 p, float dmg) {
     if (dmg <= 0.01) return 0.0;
@@ -320,14 +302,10 @@ const STAMP_FRAG = /* glsl */ `
 
   void main() {
     vec4 tex = texture2D(uMap, vUv);
-    vec3 N = normalize(vNormalWorld);
-    vec3 L1 = normalize(vec3(0.55, 0.82, 0.68));
-    vec3 L2 = normalize(vec3(-0.72, -0.32, -0.45));
-    float light = 0.56 + max(dot(N, L1), 0.0) * 0.48 + max(dot(N, L2), 0.0) * 0.14;
-    vec3 col = tex.rgb * light;
+    vec3 col = tex.rgb;
     float crack = crackPattern((vUv - 0.5) * 2.0, uDamage);
     if (crack > 0.01) {
-      col = mix(col, vec3(0.95, 0.97, 1.0), crack * 0.75);
+      col = mix(col, vec3(0.95, 0.97, 1.0), crack * 0.78);
     }
     gl_FragColor = vec4(col, 1.0);
   }
@@ -373,7 +351,11 @@ const CORE_FRAG = /* glsl */ `
   }
 `;
 
-function createSoftRadialTexture(innerRgba: string, midRgba: string, edgeRgba: string): THREE.CanvasTexture {
+function createSoftRadialTexture(
+  innerRgba: string,
+  midRgba: string,
+  edgeRgba: string
+): THREE.CanvasTexture {
   const size = 256;
   const canvas = document.createElement("canvas");
   canvas.width = size;
@@ -418,9 +400,10 @@ function buildGoldbergLayerGeometry(layerIndex: number): {
   const layer = SHELL_LAYERS[layerIndex];
   const cells = getGoldbergLayerCells(layerIndex);
   const R = layer.radius;
-  const seamR = R - 0.022;
-  const innerR = Math.max(0.45, R - 0.27);
-  const bevelInset = 0.044;
+  // Almost flush faceted shell with hairline bevel; thickness visible at hole edges
+  const seamR = R - 0.0035;
+  const innerR = Math.max(0.45, R - 0.21);
+  const bevelInset = 0.014;
 
   const positions: number[] = [];
   const normals: number[] = [];
@@ -503,11 +486,9 @@ function buildGoldbergLayerGeometry(layerIndex: number): {
 
     for (let k = 0; k < count; k++) {
       const v = cell.vertices[k];
-      // Exact shared boundary edge on the sphere => zero gap between adjacent tiles
       seamRing.push([v[0] * seamR, v[1] * seamR, v[2] * seamR]);
       innerRing.push([v[0] * innerR, v[1] * innerR, v[2] * innerR]);
 
-      // Hairline-inset top plateau vertex projected cleanly onto radius R
       const tx = v[0] * (1 - bevelInset) + n[0] * bevelInset;
       const ty = v[1] * (1 - bevelInset) + n[1] * bevelInset;
       const tz = v[2] * (1 - bevelInset) + n[2] * bevelInset;
@@ -536,7 +517,6 @@ function buildGoldbergLayerGeometry(layerIndex: number): {
         n
       );
 
-      // Compute outward radial direction of this edge for guaranteed outward winding on bevel & wall
       const midEdgeX = (cell.vertices[k][0] + cell.vertices[next][0]) * 0.5 - n[0];
       const midEdgeY = (cell.vertices[k][1] + cell.vertices[next][1]) * 0.5 - n[1];
       const midEdgeZ = (cell.vertices[k][2] + cell.vertices[next][2]) * 0.5 - n[2];
@@ -547,7 +527,7 @@ function buildGoldbergLayerGeometry(layerIndex: number): {
       ];
       const wallDir: [number, number, number] = [midEdgeX, midEdgeY, midEdgeZ];
 
-      // 2. Hairline bevel slope meeting neighbour edge-to-edge
+      // 2. Hairline bevel meeting neighbour edge-to-edge (zero gap)
       pushTri(
         topRing[k],
         seamRing[k],
@@ -573,7 +553,7 @@ function buildGoldbergLayerGeometry(layerIndex: number): {
         0.45
       );
 
-      // 3. Recessed solid sidewall (visible only when adjacent tile breaks away)
+      // 3. Recessed opaque sidewall (only seen at edges of broken holes)
       pushTri(
         seamRing[k],
         innerRing[k],
@@ -616,14 +596,17 @@ function buildGoldbergLayerGeometry(layerIndex: number): {
   };
 }
 
-function buildStampCapGeometry(cellIndex: number): THREE.BufferGeometry | null {
+function buildTileCapGeometry(
+  cellIndex: number,
+  radiusOffset: number
+): THREE.BufferGeometry | null {
   const cell = getGoldbergCell(cellIndex);
   if (!cell) return null;
   const layer = SHELL_LAYERS[cell.layerIndex];
   if (!layer) return null;
 
-  const R = layer.radius + 0.006;
-  const bevelInset = 0.046;
+  const R = layer.radius + radiusOffset;
+  const bevelInset = 0.015;
   const n: [number, number, number] = [cell.nx, cell.ny, cell.nz];
   const center: [number, number, number] = [n[0] * R, n[1] * R, n[2] * R];
   const count = cell.vertices.length;
@@ -664,19 +647,80 @@ function buildStampCapGeometry(cellIndex: number): THREE.BufferGeometry | null {
   return geo;
 }
 
+function drawStrokesToTileCanvas(
+  ctx: CanvasRenderingContext2D,
+  cellIndex: number,
+  strokes: DrawStrokeItem[]
+) {
+  const S = DRAW_TEX_SIZE;
+  ctx.clearRect(0, 0, S, S);
+  if (strokes.length === 0) return;
+
+  const cell = getGoldbergCell(cellIndex);
+  ctx.save();
+  if (cell && cell.uvs.length >= 3) {
+    ctx.beginPath();
+    for (let k = 0; k < cell.uvs.length; k++) {
+      const px = cell.uvs[k][0] * S;
+      const py = (1 - cell.uvs[k][1]) * S;
+      if (k === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+    ctx.clip();
+  }
+
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+
+  for (const s of strokes) {
+    const hex = PALETTE_HEX_BY_IDX[s.colorIndex] ?? "#ffffff";
+    const pts = s.points;
+    if (!pts || pts.length < 2) continue;
+    const lw = s.brushSize === 2 ? 13 : 6;
+    ctx.strokeStyle = hex;
+    ctx.fillStyle = hex;
+    ctx.lineWidth = lw;
+
+    if (pts.length === 2) {
+      ctx.beginPath();
+      ctx.arc(pts[0], pts[1], lw * 0.5, 0, Math.PI * 2);
+      ctx.fill();
+      continue;
+    }
+
+    ctx.beginPath();
+    ctx.moveTo(pts[0], pts[1]);
+    for (let i = 2; i < pts.length; i += 2) {
+      ctx.lineTo(pts[i], pts[i + 1]);
+    }
+    ctx.stroke();
+  }
+
+  ctx.restore();
+}
+
 export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
   function SphereCanvas(
     {
+      interactionMode = "play",
+      rotateLock = false,
+      armedTool = null,
+      drawColorIdx = 1,
+      drawBrushSize = 1,
+      myDeviceId = "",
+      getRemainingInk,
+      onInkConsume,
+      onDrawActiveChange,
+      onStrokeComplete,
+      onEraseStroke,
       onCellTap,
-      onCellPaint,
-      paintDragEnabled = false,
+      onStampTilePick,
       interactive = true,
-      liteMode = false,
       reducedMotion = false,
       surgeActive = false,
       finalStretch = false,
       screenMode = false,
-      onAutoLiteMode,
       className = "",
     },
     ref
@@ -685,33 +729,50 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
     const [bgLayerIdx, setBgLayerIdx] = useState(0);
 
     const propsRef = useRef({
+      interactionMode,
+      rotateLock,
+      armedTool,
+      drawColorIdx,
+      drawBrushSize,
+      myDeviceId,
+      getRemainingInk,
+      onInkConsume,
+      onDrawActiveChange,
+      onStrokeComplete,
+      onEraseStroke,
       onCellTap,
-      onCellPaint,
-      paintDragEnabled,
+      onStampTilePick,
       interactive,
-      liteMode,
       reducedMotion,
       surgeActive,
       finalStretch,
       screenMode,
-      onAutoLiteMode,
     });
     propsRef.current = {
+      interactionMode,
+      rotateLock,
+      armedTool,
+      drawColorIdx,
+      drawBrushSize,
+      myDeviceId,
+      getRemainingInk,
+      onInkConsume,
+      onDrawActiveChange,
+      onStrokeComplete,
+      onEraseStroke,
       onCellTap,
-      onCellPaint,
-      paintDragEnabled,
+      onStampTilePick,
       interactive,
-      liteMode,
       reducedMotion,
       surgeActive,
       finalStretch,
       screenMode,
-      onAutoLiteMode,
     };
 
     const apiRef = useRef<SphereCanvasHandle | null>(null);
     useImperativeHandle(ref, () => ({
       syncState: (...args) => apiRef.current?.syncState(...args),
+      syncDrawStrokes: (...args) => apiRef.current?.syncDrawStrokes(...args),
       triggerTapImpact: (...args) => apiRef.current?.triggerTapImpact(...args),
       triggerBreakEffect: (...args) => apiRef.current?.triggerBreakEffect(...args),
       triggerShockwave: (...args) => apiRef.current?.triggerShockwave(...args),
@@ -725,34 +786,48 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
       const container = containerRef.current;
       if (!container) return;
 
+      const FOV_DEG = 40;
+      const OUTER_RADIUS = SHELL_LAYERS[0].radius;
+
+      const computeDefaultDistForSize = (w: number, h: number): number => {
+        const aspect = Math.max(0.25, w / Math.max(1, h));
+        const vHalf = (FOV_DEG * Math.PI) / 360;
+        const tanV = Math.tan(vHalf);
+        const tanH = tanV * aspect;
+        const tanMin = Math.min(tanV, tanH);
+        // Sphere fills ~70% of the shorter side of the free viewport area
+        const fill = propsRef.current.screenMode ? 0.76 : 0.70;
+        const denom = Math.max(0.05, fill * tanMin);
+        return OUTER_RADIUS * Math.sqrt(1 + 1 / (denom * denom));
+      };
+
+      const initW = Math.max(1, container.clientWidth);
+      const initH = Math.max(1, container.clientHeight);
       const scene = new THREE.Scene();
-      const camera = new THREE.PerspectiveCamera(
-        42,
-        Math.max(1, container.clientWidth) / Math.max(1, container.clientHeight),
-        0.1,
-        60
-      );
-      const defaultDist = propsRef.current.screenMode ? 5.65 : 6.15;
+      const camera = new THREE.PerspectiveCamera(FOV_DEG, initW / initH, 0.1, 80);
+
+      let defaultDist = computeDefaultDistForSize(initW, initH);
       let cameraDist = defaultDist;
       let targetCameraDist = defaultDist;
       let resettingCamera = false;
       camera.position.set(0, 0, cameraDist);
 
       const renderer = new THREE.WebGLRenderer({
-        antialias: !propsRef.current.liteMode,
+        antialias: true,
         alpha: true,
         powerPreference: "high-performance",
       });
       renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-      renderer.setSize(container.clientWidth, container.clientHeight);
+      renderer.setSize(initW, initH);
       renderer.setClearColor(0x000000, 0);
+      renderer.outputColorSpace = THREE.SRGBColorSpace;
       container.innerHTML = "";
       container.appendChild(renderer.domElement);
 
       const sphereGroup = new THREE.Group();
       scene.add(sphereGroup);
 
-      // Subtle studio reflection glow under the sphere
+      // Subtle studio reflection glow under sphere
       const floorGlowTex = createSoftRadialTexture(
         "rgba(255, 255, 255, 0.52)",
         "rgba(255, 255, 255, 0.16)",
@@ -762,7 +837,7 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
         map: floorGlowTex,
         color: new THREE.Color(SHELL_LAYERS[0].floorGlowHex),
         transparent: true,
-        opacity: 0.34,
+        opacity: 0.3,
         blending: THREE.AdditiveBlending,
         depthWrite: false,
       });
@@ -773,8 +848,8 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
       scene.add(floorGlowMesh);
       const targetFloorColor = new THREE.Color(SHELL_LAYERS[0].floorGlowHex);
 
-      // Faint drifting dust motes in calm studio space
-      const DUST_COUNT = 90;
+      // Faint drifting dust motes
+      const DUST_COUNT = 72;
       const dustPositions = new Float32Array(DUST_COUNT * 3);
       const dustSeeds = new Float32Array(DUST_COUNT * 3);
       for (let i = 0; i < DUST_COUNT; i++) {
@@ -800,7 +875,7 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
         color: new THREE.Color(SHELL_LAYERS[0].accentHex),
         size: 0.085,
         transparent: true,
-        opacity: 0.28,
+        opacity: 0.24,
         depthWrite: false,
         blending: THREE.AdditiveBlending,
       });
@@ -820,19 +895,19 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
         damageVals: Float32Array;
         localImpacts: Float32Array;
         remotePulses: Float32Array;
-        paintVals: Uint8Array;
       }
 
       const layerVisuals: LayerVisual[] = [];
+      const shellMeshes: THREE.Mesh[] = [];
 
       for (const layer of SHELL_LAYERS) {
         const { geometry, triToLocal } = buildGoldbergLayerGeometry(layer.index);
         const stateData = new Uint8Array(TEX_WIDTH * 4);
         for (let i = 0; i < layer.cellCount; i++) {
-          stateData[i * 4] = 255; // alive
-          stateData[i * 4 + 1] = 0; // damage
-          stateData[i * 4 + 2] = 0; // pulse/impact
-          stateData[i * 4 + 3] = 0; // paint
+          stateData[i * 4] = 255;
+          stateData[i * 4 + 1] = 0;
+          stateData[i * 4 + 2] = 0;
+          stateData[i * 4 + 3] = 0;
         }
         const stateTex = new THREE.DataTexture(
           stateData,
@@ -857,15 +932,15 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
             uTexWidth: { value: TEX_WIDTH },
             uLayerType: { value: layer.index },
             uTime: { value: 0 },
-            uLiteMode: { value: propsRef.current.liteMode ? 1 : 0 },
             uSurge: { value: 0 },
-            uPalette: { value: PALETTE_VEC3 },
           },
         });
 
         const mesh = new THREE.Mesh(geometry, mat);
+        mesh.userData.layerIndex = layer.index;
         mesh.frustumCulled = false;
         sphereGroup.add(mesh);
+        shellMeshes.push(mesh);
 
         const aliveFlags = new Uint8Array(layer.cellCount);
         aliveFlags.fill(1);
@@ -880,9 +955,89 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
           damageVals: new Float32Array(layer.cellCount),
           localImpacts: new Float32Array(layer.cellCount),
           remotePulses: new Float32Array(layer.cellCount),
-          paintVals: new Uint8Array(layer.cellCount),
         });
       }
+
+      // Per-tile 128x128 unlit freehand drawing canvas overlays
+      interface DrawOverlayEntry {
+        mesh: THREE.Mesh;
+        material: THREE.MeshBasicMaterial;
+        canvas: HTMLCanvasElement;
+        ctx: CanvasRenderingContext2D;
+        texture: THREE.CanvasTexture;
+      }
+
+      const drawOverlays = new Map<number, DrawOverlayEntry>();
+      let cachedStrokesByCell = new Map<number, DrawStrokeItem[]>();
+
+      const disposeDrawOverlay = (cellIndex: number) => {
+        const entry = drawOverlays.get(cellIndex);
+        if (!entry) return;
+        sphereGroup.remove(entry.mesh);
+        entry.mesh.geometry.dispose();
+        entry.material.dispose();
+        entry.texture.dispose();
+        drawOverlays.delete(cellIndex);
+      };
+
+      const ensureDrawOverlay = (cellIndex: number): DrawOverlayEntry | null => {
+        const existing = drawOverlays.get(cellIndex);
+        if (existing) return existing;
+        const geo = buildTileCapGeometry(cellIndex, 0.0045);
+        if (!geo) return null;
+        const canvas = document.createElement("canvas");
+        canvas.width = DRAW_TEX_SIZE;
+        canvas.height = DRAW_TEX_SIZE;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) {
+          geo.dispose();
+          return null;
+        }
+        const texture = new THREE.CanvasTexture(canvas);
+        texture.colorSpace = THREE.SRGBColorSpace;
+        texture.minFilter = THREE.LinearFilter;
+        texture.magFilter = THREE.LinearFilter;
+        texture.generateMipmaps = false;
+
+        // Unlit + toneMapped: false => swatch colour matches palette 100% identically
+        const material = new THREE.MeshBasicMaterial({
+          map: texture,
+          transparent: true,
+          depthWrite: false,
+          toneMapped: false,
+          polygonOffset: true,
+          polygonOffsetFactor: -1,
+        });
+        const mesh = new THREE.Mesh(geo, material);
+        mesh.frustumCulled = false;
+        mesh.renderOrder = 2;
+        sphereGroup.add(mesh);
+
+        const entry: DrawOverlayEntry = { mesh, material, canvas, ctx, texture };
+        drawOverlays.set(cellIndex, entry);
+        return entry;
+      };
+
+      const redrawTileStrokes = (cellIndex: number, extraLive?: DrawStrokeItem | null) => {
+        const cell = getGoldbergCell(cellIndex);
+        if (!cell) return;
+        const vis = layerVisuals[cell.layerIndex];
+        const localIdx = cellIndex - SHELL_LAYERS[cell.layerIndex].startIndex;
+        if (!vis || vis.aliveFlags[localIdx] !== 1) {
+          disposeDrawOverlay(cellIndex);
+          return;
+        }
+        const list = cachedStrokesByCell.get(cellIndex) ?? [];
+        const combined = extraLive ? [...list, extraLive] : list;
+        if (combined.length === 0) {
+          disposeDrawOverlay(cellIndex);
+          return;
+        }
+        const entry = ensureDrawOverlay(cellIndex);
+        if (!entry) return;
+        drawStrokesToTileCanvas(entry.ctx, cellIndex, combined);
+        entry.texture.needsUpdate = true;
+      };
 
       // Single-tile full-detail hex/pentagon stamp overlays
       const textureLoader = new THREE.TextureLoader();
@@ -897,7 +1052,7 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
         }
       >();
 
-      // Glowing Core mesh + soft bloom halo
+      // Glowing Core mesh + halo
       const coreGeo = new THREE.IcosahedronGeometry(CORE_LAYER.radius, 3);
       const coreMat = new THREE.ShaderMaterial({
         vertexShader: CORE_VERT,
@@ -928,9 +1083,25 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
       haloSprite.scale.set(2.3, 2.3, 1);
       sphereGroup.add(haloSprite);
 
-      // Pooled 3D particle shards for material-specific break bursts
-      const MAX_PARTICLES = 260;
-      const shardGeo = new THREE.TetrahedronGeometry(0.055, 0);
+      // Armed power-up targeting hint ring on the sphere
+      const aimRingGeo = new THREE.RingGeometry(0.14, 0.195, 36);
+      const aimRingMat = new THREE.MeshBasicMaterial({
+        color: 0xfbbf24,
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.92,
+        toneMapped: false,
+        depthWrite: false,
+      });
+      const aimRingMesh = new THREE.Mesh(aimRingGeo, aimRingMat);
+      aimRingMesh.visible = false;
+      aimRingMesh.renderOrder = 5;
+      sphereGroup.add(aimRingMesh);
+      let hoveredAimCell: number | null = null;
+
+      // Pooled 3D particle shards
+      const MAX_PARTICLES = 240;
+      const shardGeo = new THREE.TetrahedronGeometry(0.052, 0);
       const shardMat = new THREE.MeshBasicMaterial({
         color: 0xffffff,
         transparent: true,
@@ -986,10 +1157,7 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
         if (cellIndex < 0 || cellIndex >= TOTAL_SHELL_CELLS) return;
         const c = allCoords[cellIndex];
         const layer = SHELL_LAYERS[layerIndex] ?? SHELL_LAYERS[0];
-        const isLite = propsRef.current.liteMode;
-        const count =
-          countOverride ??
-          (isLite ? 4 : layerIndex === 0 ? 11 : layerIndex === 3 ? 12 : 9);
+        const count = countOverride ?? (layerIndex === 0 ? 10 : layerIndex === 3 ? 11 : 8);
 
         const baseColors: Record<number, number[]> = {
           0: [0xa5f3fc, 0xe0f2fe, 0x38bdf8],
@@ -1006,17 +1174,17 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
 
           const speed =
             layerIndex === 3
-              ? 2.4 + Math.random() * 2.2
+              ? 2.2 + Math.random() * 2.0
               : layerIndex === 2
               ? 0.9 + Math.random() * 1.1
-              : 1.3 + Math.random() * 1.7;
+              : 1.2 + Math.random() * 1.6;
 
           p.active = true;
           p.age = 0;
-          p.life = layerIndex === 3 ? 0.42 + Math.random() * 0.25 : 0.65 + Math.random() * 0.45;
-          p.px = c.nx * layer.radius + (Math.random() - 0.5) * 0.1;
-          p.py = c.ny * layer.radius + (Math.random() - 0.5) * 0.1;
-          p.pz = c.nz * layer.radius + (Math.random() - 0.5) * 0.1;
+          p.life = layerIndex === 3 ? 0.42 + Math.random() * 0.24 : 0.6 + Math.random() * 0.4;
+          p.px = c.nx * layer.radius + (Math.random() - 0.5) * 0.08;
+          p.py = c.ny * layer.radius + (Math.random() - 0.5) * 0.08;
+          p.pz = c.nz * layer.radius + (Math.random() - 0.5) * 0.08;
           p.vx = (c.nx + (Math.random() - 0.5) * 1.1) * speed;
           p.vy = (c.ny + (Math.random() - 0.5) * 1.1) * speed;
           p.vz = (c.nz + (Math.random() - 0.5) * 1.1) * speed;
@@ -1026,13 +1194,8 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
           p.rvx = (Math.random() - 0.5) * 10;
           p.rvy = (Math.random() - 0.5) * 10;
           p.rvz = (Math.random() - 0.5) * 10;
-          p.scale =
-            layerIndex === 0
-              ? 0.8 + Math.random() * 0.8
-              : layerIndex === 3
-              ? 0.45 + Math.random() * 0.45
-              : 0.7 + Math.random() * 0.9;
-          p.gravity = layerIndex === 2 ? 2.4 : layerIndex === 4 ? -0.35 : 0.7;
+          p.scale = layerIndex === 3 ? 0.45 + Math.random() * 0.45 : 0.65 + Math.random() * 0.75;
+          p.gravity = layerIndex === 2 ? 2.3 : layerIndex === 4 ? -0.35 : 0.7;
           p.color.setHex(palette[k % palette.length]);
         }
       };
@@ -1040,15 +1203,20 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
       const writeTileTexel = (vis: LayerVisual, localIdx: number) => {
         const off = localIdx * 4;
         vis.stateData[off] = vis.aliveFlags[localIdx] ? 255 : 0;
-        vis.stateData[off + 1] = Math.max(0, Math.min(255, Math.round(vis.damageVals[localIdx] * 255)));
+        vis.stateData[off + 1] = Math.max(
+          0,
+          Math.min(255, Math.round(vis.damageVals[localIdx] * 255))
+        );
         const loc = vis.localImpacts[localIdx];
         const rem = vis.remotePulses[localIdx];
-        if (loc > 0.01) {
+        if (loc > 0.004) {
           vis.stateData[off + 2] = 128 + Math.min(127, Math.round(loc * 127));
-        } else {
+        } else if (rem > 0.004) {
           vis.stateData[off + 2] = Math.min(127, Math.round(rem * 127));
+        } else {
+          vis.stateData[off + 2] = 0;
         }
-        vis.stateData[off + 3] = vis.paintVals[localIdx];
+        vis.stateData[off + 3] = 0;
       };
 
       const prevHp = new Uint8Array(TOTAL_SHELL_CELLS);
@@ -1060,7 +1228,6 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
 
       const syncActiveStamps = (cellHp: Uint8Array, activeStamps?: ActiveStampInfo[]) => {
         if (!activeStamps) {
-          // Still remove any stamp whose tile just broke optimistically
           stampEntries.forEach((entry, id) => {
             if (cellHp[entry.cellIndex] <= 0) {
               sphereGroup.remove(entry.mesh);
@@ -1090,7 +1257,6 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
           }
         }
 
-        // Dispose removed or broken stamps
         stampEntries.forEach((entry, id) => {
           if (!aliveIds.has(id)) {
             sphereGroup.remove(entry.mesh);
@@ -1101,7 +1267,6 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
           }
         });
 
-        // Create meshes for newly approved stamps and update damage uniform
         for (const s of activeStamps) {
           if (!aliveIds.has(s.id)) continue;
           const existing = stampEntries.get(s.id);
@@ -1114,7 +1279,7 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
             continue;
           }
 
-          const geo = buildStampCapGeometry(s.cellIndex);
+          const geo = buildTileCapGeometry(s.cellIndex, 0.0055);
           if (!geo) continue;
           const tex = textureLoader.load(s.imageUrl);
           tex.colorSpace = THREE.SRGBColorSpace;
@@ -1134,6 +1299,7 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
           });
           const mesh = new THREE.Mesh(geo, mat);
           mesh.frustumCulled = false;
+          mesh.renderOrder = 3;
           sphereGroup.add(mesh);
           stampEntries.set(s.id, {
             mesh,
@@ -1147,8 +1313,63 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
 
       const raycaster = new THREE.Raycaster();
       const pointerNdc = new THREE.Vector2();
+      const invSphereMat = new THREE.Matrix4();
+      const tmpLocalPt = new THREE.Vector3();
 
-      const pickAliveCellAtClientPoint = (clientX: number, clientY: number): number | null => {
+      interface ExposedHit {
+        cellIndex: number;
+        layerIndex: number;
+        u: number;
+        v: number;
+        ux: number;
+        uy: number;
+        uz: number;
+      }
+
+      /** Raycast ALL shell layers (0..4) and return the closest intact exposed tile + UV. */
+      const pickExposedTileAtClientPoint = (
+        clientX: number,
+        clientY: number
+      ): ExposedHit | null => {
+        const rect = renderer.domElement.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return null;
+        pointerNdc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+        pointerNdc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+        raycaster.setFromCamera(pointerNdc, camera);
+        sphereGroup.updateMatrixWorld();
+
+        const hits = raycaster.intersectObjects(shellMeshes, false);
+        for (const hit of hits) {
+          if (hit.faceIndex == null) continue;
+          const layerIndex = hit.object.userData.layerIndex as number;
+          const vis = layerVisuals[layerIndex];
+          if (!vis) continue;
+          const localIdx = vis.triToLocal[hit.faceIndex];
+          if (localIdx === undefined || vis.aliveFlags[localIdx] !== 1) continue;
+
+          const cellIndex = SHELL_LAYERS[layerIndex].startIndex + localIdx;
+          const cell = getGoldbergCell(cellIndex);
+          if (!cell) continue;
+
+          invSphereMat.copy(sphereGroup.matrixWorld).invert();
+          tmpLocalPt.copy(hit.point).applyMatrix4(invSphereMat).normalize();
+          const [u, v] = projectUnitPointToCellUv(cell, tmpLocalPt.x, tmpLocalPt.y, tmpLocalPt.z);
+
+          return {
+            cellIndex,
+            layerIndex,
+            u,
+            v,
+            ux: tmpLocalPt.x,
+            uy: tmpLocalPt.y,
+            uz: tmpLocalPt.z,
+          };
+        }
+        return null;
+      };
+
+      /** Raycast active layer (for Play mode taps & armed power-ups). */
+      const pickPlayCellAtClientPoint = (clientX: number, clientY: number): number | null => {
         const rect = renderer.domElement.getBoundingClientRect();
         if (rect.width <= 0 || rect.height <= 0) return null;
         pointerNdc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
@@ -1191,7 +1412,6 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
       apiRef.current = {
         syncState(
           cellHp,
-          graffiti,
           layerMaxHp,
           currentLayer,
           coreHp,
@@ -1209,7 +1429,7 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
           coreMat.uniforms.uDamage.value =
             coreMaxHp > 0 ? Math.max(0, Math.min(1, 1 - coreHp / coreMaxHp)) : 0;
 
-          let particleBudget = propsRef.current.liteMode ? 2 : 6;
+          let particleBudget = 6;
 
           for (const layer of SHELL_LAYERS) {
             const vis = layerVisuals[layer.index];
@@ -1224,7 +1444,6 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
               const isAlive = hp > 0;
               const prev = prevHp[gIdx];
 
-              // Soft luminous light pulse when other players hit or break tiles
               if (
                 emitRemoteParticles &&
                 hasInitialSync &&
@@ -1235,7 +1454,6 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
                   vis.remotePulses[i] = 1.0;
                   texDirty = true;
                 } else {
-                  // Tile broke remotely: gently illuminate immediate living neighbours
                   const cell = layerCells[i];
                   if (cell) {
                     for (const nbGlobal of cell.neighbours) {
@@ -1245,13 +1463,13 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
                         nbLocal < layer.cellCount &&
                         cellHp[nbGlobal] > 0
                       ) {
-                        vis.remotePulses[nbLocal] = Math.max(vis.remotePulses[nbLocal], 0.8);
+                        vis.remotePulses[nbLocal] = Math.max(vis.remotePulses[nbLocal], 0.78);
                       }
                     }
                     texDirty = true;
                   }
                   if (particleBudget > 0) {
-                    spawnBurst(gIdx, layer.index, propsRef.current.liteMode ? 3 : 6);
+                    spawnBurst(gIdx, layer.index, 6);
                     particleBudget--;
                   }
                 }
@@ -1260,18 +1478,16 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
               if (wasAlive !== isAlive) {
                 vis.aliveFlags[i] = isAlive ? 1 : 0;
                 texDirty = true;
+                if (!isAlive) {
+                  // Drawing disappears cleanly when its tile breaks
+                  disposeDrawOverlay(gIdx);
+                }
               }
               prevHp[gIdx] = hp;
 
               const nextDmg = isAlive ? Math.max(0, Math.min(1, 1 - hp / maxHp)) : 1;
               if (Math.abs(vis.damageVals[i] - nextDmg) > 0.004) {
                 vis.damageVals[i] = nextDmg;
-                texDirty = true;
-              }
-
-              const pIdx = graffiti[gIdx] <= 16 ? graffiti[gIdx] : 0;
-              if (vis.paintVals[i] !== pIdx) {
-                vis.paintVals[i] = pIdx;
                 texDirty = true;
               }
             }
@@ -1288,6 +1504,26 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
           syncActiveStamps(cellHp, activeStamps);
         },
 
+        syncDrawStrokes(strokesByCell, dirtyCells = "all") {
+          cachedStrokesByCell = strokesByCell;
+          if (dirtyCells === "all") {
+            // Remove overlays for tiles with no strokes
+            Array.from(drawOverlays.keys()).forEach((cellIdx) => {
+              const list = cachedStrokesByCell.get(cellIdx);
+              if (!list || list.length === 0) {
+                disposeDrawOverlay(cellIdx);
+              }
+            });
+            cachedStrokesByCell.forEach((_list, cellIdx) => {
+              redrawTileStrokes(cellIdx, null);
+            });
+            return;
+          }
+          dirtyCells.forEach((cellIdx) => {
+            redrawTileStrokes(cellIdx, null);
+          });
+        },
+
         triggerTapImpact(cellIndex, layerIndex) {
           if (cellIndex === CORE_CELL_INDEX) {
             if (!propsRef.current.reducedMotion) screenShake = Math.max(screenShake, 0.035);
@@ -1301,7 +1537,7 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
           vis.localImpacts[local] = 1.0;
           writeTileTexel(vis, local);
           vis.stateTex.needsUpdate = true;
-          spawnBurst(cellIndex, layerIndex, propsRef.current.liteMode ? 2 : 3);
+          spawnBurst(cellIndex, layerIndex, 3);
         },
 
         triggerBreakEffect(cellIndex, layerIndex) {
@@ -1324,7 +1560,7 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
           if (!propsRef.current.reducedMotion) {
             screenShake = 0.22;
           }
-          const step = Math.max(1, Math.floor(layer.cellCount / (propsRef.current.liteMode ? 12 : 28)));
+          const step = Math.max(1, Math.floor(layer.cellCount / 28));
           for (let i = 0; i < layer.cellCount; i += step) {
             spawnBurst(layer.startIndex + i, layerIndex, 3);
           }
@@ -1351,7 +1587,6 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
           const vis = layerVisuals[layerIndex];
           if (!vis) return null;
 
-          // Transform camera-facing direction (+Z in world space) into sphereGroup local space
           const invQuat = sphereGroup.quaternion.clone().invert();
           const viewLocal = new THREE.Vector3(0, 0, 1).applyQuaternion(invQuat).normalize();
 
@@ -1370,8 +1605,9 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
         },
       };
 
-      // Interaction: drag rotation with inertia, closer pinch/scroll zoom,
-      // double-tap empty space to reset camera, and single-tile drag-to-paint
+      // =========================================================================
+      // INTERACTION: Play, Draw (freehand cross-tile + own-stroke erase), Stamp
+      // =========================================================================
       const activePointers = new Map<number, { x: number; y: number }>();
       let dragStartX = 0;
       let dragStartY = 0;
@@ -1380,10 +1616,7 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
       let downTime = 0;
       let movedDist = 0;
       let isRotating = false;
-      let isPaintDragging = false;
-      let lastPaintedCell: number | null = null;
-      let lastPaintX = 0;
-      let lastPaintY = 0;
+      let isDrawing = false;
       let prevPinchDist = 0;
       let prevPinchCenterX = 0;
       let prevPinchCenterY = 0;
@@ -1393,12 +1626,223 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
       let lastEmptyTapX = 0;
       let lastEmptyTapY = 0;
 
+      // Active freehand brush segment state
+      let activeStroke: {
+        cellIndex: number;
+        colorIndex: number;
+        brushSize: DrawBrushSize;
+        points: number[];
+        lastPx: number;
+        lastPy: number;
+        lastUx: number;
+        lastUy: number;
+        lastUz: number;
+      } | null = null;
+      let lastDrawClientX = 0;
+      let lastDrawClientY = 0;
+      let lastEraseTs = 0;
+      let tempStrokeIdCounter = -1000;
+
+      const uvToTexel = (u: number, v: number): [number, number] => [
+        Math.max(0, Math.min(DRAW_TEX_SIZE - 1, Math.round(u * (DRAW_TEX_SIZE - 1)))),
+        Math.max(0, Math.min(DRAW_TEX_SIZE - 1, Math.round((1 - v) * (DRAW_TEX_SIZE - 1)))),
+      ];
+
       const getMinZoomDist = () => {
         const r =
           activeLayerIdx < SHELL_LAYERS.length
             ? SHELL_LAYERS[activeLayerIdx].radius
             : CORE_LAYER.radius;
-        return Math.max(1.85, r + 0.62);
+        return Math.max(1.55, r + 0.34);
+      };
+
+      const getMaxZoomDist = () => defaultDist * 1.42;
+
+      const flushActiveStroke = () => {
+        if (!activeStroke) return;
+        const finished = activeStroke;
+        activeStroke = null;
+        if (finished.points.length >= 2) {
+          const newItem: DrawStrokeItem = {
+            id: tempStrokeIdCounter--,
+            cellIndex: finished.cellIndex,
+            deviceId: propsRef.current.myDeviceId,
+            colorIndex: finished.colorIndex,
+            brushSize: finished.brushSize,
+            points: finished.points,
+          };
+          const arr = cachedStrokesByCell.get(finished.cellIndex);
+          if (arr) arr.push(newItem);
+          else cachedStrokesByCell.set(finished.cellIndex, [newItem]);
+          redrawTileStrokes(finished.cellIndex, null);
+
+          propsRef.current.onStrokeComplete?.({
+            cellIndex: finished.cellIndex,
+            colorIndex: finished.colorIndex,
+            brushSize: finished.brushSize,
+            points: finished.points,
+          });
+        }
+      };
+
+      const stopDrawingSession = () => {
+        if (!isDrawing) return;
+        flushActiveStroke();
+        isDrawing = false;
+        propsRef.current.onDrawActiveChange?.(false);
+      };
+
+      const applyDrawSample = (hit: ExposedHit) => {
+        const { drawColorIdx: colorIdx, drawBrushSize: bSize, getRemainingInk: getInk } =
+          propsRef.current;
+        const [px, py] = uvToTexel(hit.u, hit.v);
+
+        // Eraser mode: erases ONLY own strokes locally & emits erase op
+        if (colorIdx === 0) {
+          const nowMs = performance.now();
+          if (nowMs - lastEraseTs < 24) return;
+          lastEraseTs = nowMs;
+          const radius = bSize === 2 ? 20 : 12;
+          propsRef.current.onEraseStroke?.({
+            cellIndex: hit.cellIndex,
+            x: px,
+            y: py,
+            radius,
+          });
+          return;
+        }
+
+        const remInk = getInk ? getInk() : 100;
+        if (remInk <= 0.1) {
+          flushActiveStroke();
+          propsRef.current.onDrawActiveChange?.(false);
+          return;
+        }
+
+        if (!activeStroke) {
+          const nextStroke = {
+            cellIndex: hit.cellIndex,
+            colorIndex: colorIdx,
+            brushSize: bSize,
+            points: [px, py],
+            lastPx: px,
+            lastPy: py,
+            lastUx: hit.ux,
+            lastUy: hit.uy,
+            lastUz: hit.uz,
+          };
+          activeStroke = nextStroke;
+          propsRef.current.onInkConsume?.(0.8);
+          redrawTileStrokes(hit.cellIndex, {
+            id: -1,
+            cellIndex: hit.cellIndex,
+            deviceId: propsRef.current.myDeviceId,
+            colorIndex: colorIdx,
+            brushSize: bSize,
+            points: nextStroke.points,
+          });
+          return;
+        }
+
+        // Seamless cross-tile transition!
+        if (activeStroke.cellIndex !== hit.cellIndex) {
+          const prevCell = getGoldbergCell(activeStroke.cellIndex);
+          if (prevCell) {
+            const [exitU, exitV] = projectUnitPointToCellUv(prevCell, hit.ux, hit.uy, hit.uz);
+            const [ex, ey] = uvToTexel(exitU, exitV);
+            const segPx = Math.hypot(ex - activeStroke.lastPx, ey - activeStroke.lastPy);
+            if (segPx >= 2 && segPx < DRAW_TEX_SIZE * 1.1) {
+              activeStroke.points.push(ex, ey);
+              propsRef.current.onInkConsume?.((segPx / DRAW_TEX_SIZE) * DRAW_INK_PER_TILE_WIDTH);
+            }
+          }
+          const prevUx = activeStroke.lastUx;
+          const prevUy = activeStroke.lastUy;
+          const prevUz = activeStroke.lastUz;
+          flushActiveStroke();
+
+          if ((getInk ? getInk() : 100) <= 0.1) {
+            propsRef.current.onDrawActiveChange?.(false);
+            return;
+          }
+
+          const nextCell = getGoldbergCell(hit.cellIndex);
+          const nextPts: number[] = [];
+          if (nextCell) {
+            const [enterU, enterV] = projectUnitPointToCellUv(nextCell, prevUx, prevUy, prevUz);
+            const [nx, ny] = uvToTexel(enterU, enterV);
+            if (Math.hypot(px - nx, py - ny) < DRAW_TEX_SIZE * 1.1) {
+              nextPts.push(nx, ny);
+            }
+          }
+          nextPts.push(px, py);
+
+          const nextStroke = {
+            cellIndex: hit.cellIndex,
+            colorIndex: colorIdx,
+            brushSize: bSize,
+            points: nextPts,
+            lastPx: px,
+            lastPy: py,
+            lastUx: hit.ux,
+            lastUy: hit.uy,
+            lastUz: hit.uz,
+          };
+          activeStroke = nextStroke;
+          redrawTileStrokes(hit.cellIndex, {
+            id: -1,
+            cellIndex: hit.cellIndex,
+            deviceId: propsRef.current.myDeviceId,
+            colorIndex: colorIdx,
+            brushSize: bSize,
+            points: nextStroke.points,
+          });
+          return;
+        }
+
+        // Same tile: append point if moved enough
+        const segPx = Math.hypot(px - activeStroke.lastPx, py - activeStroke.lastPy);
+        if (segPx < 2.2) return;
+
+        activeStroke.points.push(px, py);
+        activeStroke.lastPx = px;
+        activeStroke.lastPy = py;
+        activeStroke.lastUx = hit.ux;
+        activeStroke.lastUy = hit.uy;
+        activeStroke.lastUz = hit.uz;
+
+        propsRef.current.onInkConsume?.((segPx / DRAW_TEX_SIZE) * DRAW_INK_PER_TILE_WIDTH);
+
+        redrawTileStrokes(hit.cellIndex, {
+          id: -1,
+          cellIndex: hit.cellIndex,
+          deviceId: propsRef.current.myDeviceId,
+          colorIndex: colorIdx,
+          brushSize: bSize,
+          points: activeStroke.points,
+        });
+
+        // Cap individual stroke chunk length cleanly so batch payloads stay compact
+        if (activeStroke.points.length >= 160) {
+          const carryPx = px;
+          const carryPy = py;
+          flushActiveStroke();
+          activeStroke = {
+            cellIndex: hit.cellIndex,
+            colorIndex: colorIdx,
+            brushSize: bSize,
+            points: [carryPx, carryPy],
+            lastPx: carryPx,
+            lastPy: carryPy,
+            lastUx: hit.ux,
+            lastUy: hit.uy,
+            lastUz: hit.uz,
+          };
+        }
+      };
+
+      const handleContextMenu = (e: MouseEvent) => {
+        e.preventDefault();
       };
 
       const handlePointerDown = (e: PointerEvent) => {
@@ -1407,66 +1851,88 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
         activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
         resettingCamera = false;
 
-        if (activePointers.size === 1) {
-          dragStartX = e.clientX;
-          dragStartY = e.clientY;
-          lastX = e.clientX;
-          lastY = e.clientY;
-          downTime = performance.now();
-          movedDist = 0;
-
-          if (propsRef.current.paintDragEnabled && propsRef.current.onCellPaint) {
-            const hitCell = pickAliveCellAtClientPoint(e.clientX, e.clientY);
-            if (hitCell !== null && hitCell < TOTAL_SHELL_CELLS) {
-              isPaintDragging = true;
-              isRotating = false;
-              lastPaintedCell = hitCell;
-              lastPaintX = e.clientX;
-              lastPaintY = e.clientY;
-              velRotX = 0;
-              velRotY = 0;
-              propsRef.current.onCellPaint(hitCell);
-              return;
-            }
-          }
-
-          isPaintDragging = false;
-          isRotating = true;
-          lastPaintedCell = null;
-        } else if (activePointers.size === 2) {
+        if (activePointers.size === 2) {
+          stopDrawingSession();
           isRotating = false;
-          isPaintDragging = false;
-          lastPaintedCell = null;
           const pts = Array.from(activePointers.values());
           prevPinchDist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
           prevPinchCenterX = (pts[0].x + pts[1].x) * 0.5;
           prevPinchCenterY = (pts[0].y + pts[1].y) * 0.5;
+          return;
         }
+
+        if (activePointers.size !== 1) return;
+
+        dragStartX = e.clientX;
+        dragStartY = e.clientY;
+        lastX = e.clientX;
+        lastY = e.clientY;
+        downTime = performance.now();
+        movedDist = 0;
+
+        const isRightOrShiftRotate = e.button === 2 || e.shiftKey;
+        const mode = propsRef.current.interactionMode;
+        const rotLocked = propsRef.current.rotateLock;
+
+        // Draw mode: 1-finger or left-drag draws unless Rotate lock or Right/Shift drag
+        if (mode === "draw" && !rotLocked && !isRightOrShiftRotate) {
+          const hit = pickExposedTileAtClientPoint(e.clientX, e.clientY);
+          if (hit) {
+            isDrawing = true;
+            isRotating = false;
+            lastDrawClientX = e.clientX;
+            lastDrawClientY = e.clientY;
+            velRotX = 0;
+            velRotY = 0;
+            const hasInkOrEraser =
+              propsRef.current.drawColorIdx === 0 ||
+              (propsRef.current.getRemainingInk ? propsRef.current.getRemainingInk() > 0.1 : true);
+            if (hasInkOrEraser) {
+              propsRef.current.onDrawActiveChange?.(true);
+            }
+            applyDrawSample(hit);
+            return;
+          }
+        }
+
+        // Otherwise start rotating (Play mode, Rotate lock, Stamp drag, Right/Shift drag, or dragging empty space)
+        isDrawing = false;
+        isRotating = true;
       };
 
       const handlePointerMove = (e: PointerEvent) => {
         if (!propsRef.current.interactive) return;
+
+        // Hover aim ring when armed power-up is active on desktop
+        if (activePointers.size === 0) {
+          if (propsRef.current.armedTool && propsRef.current.interactionMode === "play") {
+            const aim = pickPlayCellAtClientPoint(e.clientX, e.clientY);
+            hoveredAimCell = aim !== null && aim < TOTAL_SHELL_CELLS ? aim : null;
+          }
+          return;
+        }
+
         if (!activePointers.has(e.pointerId)) return;
         activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
+        // Two-finger pinch zoom + two-finger drag rotate
         if (activePointers.size === 2) {
           const pts = Array.from(activePointers.values());
           const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
           const cx = (pts[0].x + pts[1].x) * 0.5;
           const cy = (pts[0].y + pts[1].y) * 0.5;
           if (prevPinchDist > 0) {
-            const delta = (prevPinchDist - dist) * 0.013;
-            const minD = getMinZoomDist();
-            cameraDist = Math.max(minD, Math.min(8.4, cameraDist + delta));
+            const delta = (prevPinchDist - dist) * 0.016;
+            cameraDist = Math.max(getMinZoomDist(), Math.min(getMaxZoomDist(), cameraDist + delta));
             targetCameraDist = cameraDist;
           }
-          // Two-finger pan also rotates gently (super helpful while in Paint mode)
           const pdx = cx - prevPinchCenterX;
           const pdy = cy - prevPinchCenterY;
-          sphereGroup.rotation.y += pdx * 0.006;
+          const zoomFactor = Math.max(0.42, Math.min(1.1, cameraDist / defaultDist));
+          sphereGroup.rotation.y += pdx * 0.0068 * zoomFactor;
           sphereGroup.rotation.x = Math.max(
             -1.48,
-            Math.min(1.48, sphereGroup.rotation.x + pdy * 0.006)
+            Math.min(1.48, sphereGroup.rotation.x + pdy * 0.0068 * zoomFactor)
           );
           prevPinchDist = dist;
           prevPinchCenterX = cx;
@@ -1474,21 +1940,23 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
           return;
         }
 
-        if (isPaintDragging && propsRef.current.paintDragEnabled && propsRef.current.onCellPaint) {
-          const segDist = Math.hypot(e.clientX - lastPaintX, e.clientY - lastPaintY);
-          const steps = Math.max(1, Math.min(16, Math.ceil(segDist / 12)));
+        // Freehand brush / eraser dragging
+        if (isDrawing) {
+          const segDist = Math.hypot(e.clientX - lastDrawClientX, e.clientY - lastDrawClientY);
+          const steps = Math.max(1, Math.min(20, Math.ceil(segDist / 6)));
           for (let s = 1; s <= steps; s++) {
             const t = s / steps;
-            const sx = lastPaintX + (e.clientX - lastPaintX) * t;
-            const sy = lastPaintY + (e.clientY - lastPaintY) * t;
-            const hitCell = pickAliveCellAtClientPoint(sx, sy);
-            if (hitCell !== null && hitCell < TOTAL_SHELL_CELLS && hitCell !== lastPaintedCell) {
-              lastPaintedCell = hitCell;
-              propsRef.current.onCellPaint(hitCell);
+            const sx = lastDrawClientX + (e.clientX - lastDrawClientX) * t;
+            const sy = lastDrawClientY + (e.clientY - lastDrawClientY) * t;
+            const hit = pickExposedTileAtClientPoint(sx, sy);
+            if (hit) {
+              applyDrawSample(hit);
+            } else {
+              flushActiveStroke();
             }
           }
-          lastPaintX = e.clientX;
-          lastPaintY = e.clientY;
+          lastDrawClientX = e.clientX;
+          lastDrawClientY = e.clientY;
           return;
         }
 
@@ -1499,16 +1967,15 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
           lastY = e.clientY;
           movedDist = Math.max(movedDist, Math.hypot(e.clientX - dragStartX, e.clientY - dragStartY));
 
-          if (movedDist > 5) {
-            // Scale rotation speed nicely when zoomed in close so fine targeting feels natural
-            const zoomFactor = Math.max(0.45, Math.min(1.1, cameraDist / defaultDist));
+          if (movedDist > 4) {
+            const zoomFactor = Math.max(0.42, Math.min(1.1, cameraDist / defaultDist));
             sphereGroup.rotation.y += dx * 0.0072 * zoomFactor;
             sphereGroup.rotation.x = Math.max(
               -1.48,
               Math.min(1.48, sphereGroup.rotation.x + dy * 0.0072 * zoomFactor)
             );
-            velRotY = dx * 0.0058 * zoomFactor;
-            velRotX = dy * 0.0058 * zoomFactor;
+            velRotY = dx * 0.0056 * zoomFactor;
+            velRotX = dy * 0.0056 * zoomFactor;
           }
         }
       };
@@ -1519,9 +1986,8 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
         activePointers.delete(e.pointerId);
         if (activePointers.size < 2) prevPinchDist = 0;
 
-        if (isPaintDragging) {
-          isPaintDragging = false;
-          lastPaintedCell = null;
+        if (isDrawing) {
+          stopDrawingSession();
           return;
         }
 
@@ -1529,12 +1995,23 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
           isRotating = false;
           const nowMs = performance.now();
           const dt = nowMs - downTime;
-          if (movedDist < 12 && dt < 360) {
-            const hitCell = pickAliveCellAtClientPoint(e.clientX, e.clientY);
-            if (hitCell !== null) {
-              propsRef.current.onCellTap?.(hitCell);
-            } else if (!isPointOnSphereSilhouette(e.clientX, e.clientY)) {
-              // Double-tap empty space resets the view smoothly
+          if (movedDist < 12 && dt < 360 && e.button !== 2) {
+            const mode = propsRef.current.interactionMode;
+            if (mode === "stamp" && !propsRef.current.rotateLock) {
+              const hit = pickExposedTileAtClientPoint(e.clientX, e.clientY);
+              if (hit) {
+                propsRef.current.onStampTilePick?.(hit.cellIndex);
+                return;
+              }
+            } else if (mode === "play") {
+              const hitCell = pickPlayCellAtClientPoint(e.clientX, e.clientY);
+              if (hitCell !== null) {
+                propsRef.current.onCellTap?.(hitCell);
+                return;
+              }
+            }
+
+            if (!isPointOnSphereSilhouette(e.clientX, e.clientY)) {
               if (
                 nowMs - lastEmptyTapTime < 360 &&
                 Math.hypot(e.clientX - lastEmptyTapX, e.clientY - lastEmptyTapY) < 56
@@ -1559,11 +2036,13 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
         e.preventDefault();
         resettingCamera = false;
         const minD = getMinZoomDist();
-        cameraDist = Math.max(minD, Math.min(8.4, cameraDist + e.deltaY * 0.0032));
+        const maxD = getMaxZoomDist();
+        cameraDist = Math.max(minD, Math.min(maxD, cameraDist + e.deltaY * 0.0042));
         targetCameraDist = cameraDist;
       };
 
       renderer.domElement.style.touchAction = "none";
+      renderer.domElement.addEventListener("contextmenu", handleContextMenu);
       renderer.domElement.addEventListener("pointerdown", handlePointerDown);
       renderer.domElement.addEventListener("pointermove", handlePointerMove);
       renderer.domElement.addEventListener("pointerup", handlePointerUp);
@@ -1574,6 +2053,15 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
         if (!container) return;
         const w = Math.max(1, container.clientWidth);
         const h = Math.max(1, container.clientHeight);
+        const prevDefault = defaultDist;
+        const nextDefault = computeDefaultDistForSize(w, h);
+        const ratio = prevDefault > 0 ? cameraDist / prevDefault : 1;
+        defaultDist = nextDefault;
+        cameraDist = Math.max(
+          getMinZoomDist(),
+          Math.min(getMaxZoomDist(), nextDefault * ratio)
+        );
+        targetCameraDist = cameraDist;
         camera.aspect = w / h;
         camera.updateProjectionMatrix();
         renderer.setSize(w, h);
@@ -1581,76 +2069,51 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
       const resizeObserver = new ResizeObserver(handleResize);
       resizeObserver.observe(container);
 
-      // Animation loop + automatic Lite mode FPS watcher
       let rafId = 0;
       let prevTime = performance.now();
-      let lowFpsAccum = 0;
-      let autoLiteFired = false;
+      const upZ = new THREE.Vector3(0, 0, 1);
+      const aimNormal = new THREE.Vector3();
 
       const animate = (now: number) => {
         rafId = requestAnimationFrame(animate);
         const dt = Math.min(0.05, Math.max(0.001, (now - prevTime) / 1000));
         prevTime = now;
 
-        if (
-          !propsRef.current.liteMode &&
-          !autoLiteFired &&
-          document.visibilityState === "visible"
-        ) {
-          const fps = 1 / dt;
-          if (fps < 32) {
-            lowFpsAccum += dt;
-            if (lowFpsAccum > 2.6) {
-              autoLiteFired = true;
-              propsRef.current.onAutoLiteMode?.();
-            }
-          } else {
-            lowFpsAccum = Math.max(0, lowFpsAccum - dt * 0.5);
-          }
-        }
-
         const tSec = now * 0.001;
-        const isLite = propsRef.current.liteMode;
         const isReduced = propsRef.current.reducedMotion;
 
-        // Smoothly tint under-sphere floor glow & ambient dust to current layer
-        floorGlowMesh.visible = !isLite;
-        dustPoints.visible = !isLite;
-        if (!isLite) {
-          floorGlowMat.color.lerp(targetFloorColor, Math.min(1, dt * 1.8));
-          dustMat.color.lerp(targetFloorColor, Math.min(1, dt * 1.8));
-          floorGlowMat.opacity = isReduced ? 0.3 : 0.28 + Math.sin(tSec * 1.1) * 0.05;
+        floorGlowMat.color.lerp(targetFloorColor, Math.min(1, dt * 1.8));
+        dustMat.color.lerp(targetFloorColor, Math.min(1, dt * 1.8));
+        floorGlowMat.opacity = isReduced ? 0.28 : 0.26 + Math.sin(tSec * 1.1) * 0.05;
 
-          if (!isReduced) {
-            for (let i = 0; i < DUST_COUNT; i++) {
-              const seed = dustSeeds[i * 3];
-              const speed = dustSeeds[i * 3 + 1];
-              const sway = dustSeeds[i * 3 + 2];
-              dustPositions[i * 3 + 1] += speed * dt;
-              dustPositions[i * 3] += Math.sin(tSec * 0.35 + seed) * sway * 0.08 * dt;
-              if (dustPositions[i * 3 + 1] > 3.2) {
-                dustPositions[i * 3 + 1] = -3.2;
-              }
-            }
-            dustPosAttr.needsUpdate = true;
+        if (!isReduced) {
+          for (let i = 0; i < DUST_COUNT; i++) {
+            const seed = dustSeeds[i * 3];
+            const speed = dustSeeds[i * 3 + 1];
+            const sway = dustSeeds[i * 3 + 2];
+            dustPositions[i * 3 + 1] += speed * dt;
+            dustPositions[i * 3] += Math.sin(tSec * 0.35 + seed) * sway * 0.08 * dt;
+            if (dustPositions[i * 3 + 1] > 3.2) dustPositions[i * 3 + 1] = -3.2;
           }
+          dustPosAttr.needsUpdate = true;
         }
 
-        // Update layer shader uniforms & smooth decay of tap impacts / remote pulses
+        // Update layer uniforms & cleanly zero out decaying tap impacts / remote pulses
         for (const vis of layerVisuals) {
           vis.material.uniforms.uTime.value = tSec;
-          vis.material.uniforms.uLiteMode.value = isLite ? 1 : 0;
           vis.material.uniforms.uSurge.value = propsRef.current.surgeActive ? 1 : 0;
 
           let texDirty = false;
           for (let i = 0; i < vis.aliveFlags.length; i++) {
-            if (vis.localImpacts[i] > 0.005) {
+            if (vis.localImpacts[i] > 0) {
               vis.localImpacts[i] = Math.max(0, vis.localImpacts[i] - dt * 6.5);
+              if (vis.localImpacts[i] < 0.004) vis.localImpacts[i] = 0;
               writeTileTexel(vis, i);
               texDirty = true;
             }
-            if (vis.remotePulses[i] > 0.005) {
-              vis.remotePulses[i] = Math.max(0, vis.remotePulses[i] - dt * 1.65);
+            if (vis.remotePulses[i] > 0) {
+              vis.remotePulses[i] = Math.max(0, vis.remotePulses[i] - dt * 1.8);
+              if (vis.remotePulses[i] < 0.004) vis.remotePulses[i] = 0;
               writeTileTexel(vis, i);
               texDirty = true;
             }
@@ -1658,15 +2121,50 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
           if (texDirty) vis.stateTex.needsUpdate = true;
         }
 
-        // Core reveal & final stretch animation
+        // Armed power-up hint ring positioned on aimed/front tile
+        const armed = propsRef.current.armedTool;
+        if (armed && propsRef.current.interactionMode === "play" && activeLayerIdx < SHELL_LAYERS.length) {
+          let aimCell = hoveredAimCell;
+          if (aimCell !== null) {
+            const c = getGoldbergCell(aimCell);
+            if (
+              !c ||
+              c.layerIndex !== activeLayerIdx ||
+              layerVisuals[c.layerIndex].aliveFlags[
+                aimCell - SHELL_LAYERS[c.layerIndex].startIndex
+              ] !== 1
+            ) {
+              aimCell = null;
+            }
+          }
+          if (aimCell === null) {
+            aimCell = apiRef.current?.getFrontVisibleCell(activeLayerIdx) ?? null;
+          }
+          if (aimCell !== null && aimCell < TOTAL_SHELL_CELLS) {
+            const c = allCoords[aimCell];
+            const layer = SHELL_LAYERS[c.layerIndex];
+            aimNormal.set(c.nx, c.ny, c.nz);
+            aimRingMesh.position.copy(aimNormal).multiplyScalar(layer.radius + 0.035);
+            aimRingMesh.quaternion.setFromUnitVectors(upZ, aimNormal);
+            const pulse = 1 + Math.sin(tSec * 6.0) * 0.08;
+            aimRingMesh.scale.setScalar((armed === "shockwave" ? 2.15 : 1.05) * pulse);
+            aimRingMat.color.setHex(armed === "shockwave" ? 0xf59e0b : 0x38bdf8);
+            aimRingMesh.visible = true;
+          } else {
+            aimRingMesh.visible = false;
+          }
+        } else {
+          aimRingMesh.visible = false;
+        }
+
+        // Core reveal & pulse animation
         coreMat.uniforms.uTime.value = tSec;
         if (coreRevealTimer >= 0) {
           coreRevealTimer += dt;
           const progress = Math.min(1, coreRevealTimer / 3.8);
           coreMat.uniforms.uReveal.value = progress;
-          const coreScale = 1 + progress * 2.1;
-          coreMesh.scale.setScalar(coreScale);
-          haloSprite.visible = !isLite;
+          coreMesh.scale.setScalar(1 + progress * 2.1);
+          haloSprite.visible = true;
           haloSprite.scale.setScalar(2.6 + progress * 7.5);
           haloMat.opacity = Math.min(1, 0.72 + progress * 0.5);
           if (coreRevealTimer > 4.4) {
@@ -1679,17 +2177,15 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
             ? 1 + Math.sin(tSec * 4.5) * 0.08
             : 1 + Math.sin(tSec * 1.8) * 0.03;
           coreMesh.scale.setScalar(isReduced ? 1 : stretchPulse);
-          haloSprite.visible = !isLite && activeLayerIdx >= 4;
-          const haloBase = propsRef.current.finalStretch ? 3.2 : 2.15;
-          haloSprite.scale.setScalar(haloBase * stretchPulse);
+          haloSprite.visible = activeLayerIdx >= 4;
+          haloSprite.scale.setScalar((propsRef.current.finalStretch ? 3.2 : 2.15) * stretchPulse);
           haloMat.opacity = propsRef.current.finalStretch ? 0.9 : 0.45;
         }
 
-        // Smooth camera view reset on double-tap empty space
+        // Camera reset or inertia
         if (resettingCamera) {
           const ease = Math.min(1, dt * 7.5);
           sphereGroup.rotation.x += (0 - sphereGroup.rotation.x) * ease;
-          // Shortest angular path around Y
           const twoPi = Math.PI * 2;
           const wrappedY = ((sphereGroup.rotation.y % twoPi) + twoPi + Math.PI) % twoPi - Math.PI;
           sphereGroup.rotation.y = wrappedY + (0 - wrappedY) * ease;
@@ -1703,12 +2199,10 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
             cameraDist = targetCameraDist;
             resettingCamera = false;
           }
-        } else if (!isRotating && !isPaintDragging) {
-          // Only /screen auto-rotates slowly; player page (/) never auto-rotates
+        } else if (!isRotating && !isDrawing) {
           if (propsRef.current.screenMode && !isReduced) {
             sphereGroup.rotation.y += 0.15 * dt;
           }
-          // Smooth inertia decay after player drag
           if (Math.abs(velRotY) > 0.0001 || Math.abs(velRotX) > 0.0001) {
             sphereGroup.rotation.y += velRotY;
             sphereGroup.rotation.x = Math.max(
@@ -1723,7 +2217,6 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
           }
         }
 
-        // Camera position + subtle /screen drift + light screen shake
         let shakeX = 0;
         let shakeY = 0;
         if (screenShake > 0.002 && !isReduced) {
@@ -1792,6 +2285,7 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
       return () => {
         cancelAnimationFrame(rafId);
         resizeObserver.disconnect();
+        renderer.domElement.removeEventListener("contextmenu", handleContextMenu);
         renderer.domElement.removeEventListener("pointerdown", handlePointerDown);
         renderer.domElement.removeEventListener("pointermove", handlePointerMove);
         renderer.domElement.removeEventListener("pointerup", handlePointerUp);
@@ -1804,12 +2298,20 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
         dustGeo.dispose();
         dustMat.dispose();
         glowTex.dispose();
+        aimRingGeo.dispose();
+        aimRingMat.dispose();
         shardGeo.dispose();
         shardMat.dispose();
         coreGeo.dispose();
         coreMat.dispose();
         rippleGeo.dispose();
         rippleMat.dispose();
+        drawOverlays.forEach((entry) => {
+          entry.mesh.geometry.dispose();
+          entry.material.dispose();
+          entry.texture.dispose();
+        });
+        drawOverlays.clear();
         stampEntries.forEach((entry) => {
           entry.mesh.geometry.dispose();
           entry.material.dispose();
@@ -1827,7 +2329,6 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
 
     return (
       <div className={`relative w-full h-full select-none overflow-hidden ${className}`}>
-        {/* Calm radial gradient backdrop that smoothly shifts colour to match the current layer */}
         {ALL_LAYERS.map((layer) => (
           <div
             key={layer.key}
@@ -1841,20 +2342,17 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
             }}
           />
         ))}
-        {/* Soft ambient floor aura reflection behind WebGL canvas (hidden in Lite mode) */}
-        {!liteMode && (
-          <div
-            aria-hidden="true"
-            className={`pointer-events-none absolute inset-x-0 bottom-[10%] h-[28%] mx-auto max-w-xl blur-3xl opacity-25 ${
-              reducedMotion ? "" : "transition-colors duration-[1600ms]"
-            }`}
-            style={{
-              background: `radial-gradient(ellipse at 50% 50%, ${
-                (ALL_LAYERS[bgLayerIdx] ?? CORE_LAYER).floorGlowHex
-              } 0%, transparent 72%)`,
-            }}
-          />
-        )}
+        <div
+          aria-hidden="true"
+          className={`pointer-events-none absolute inset-x-0 bottom-[10%] h-[28%] mx-auto max-w-xl blur-3xl opacity-25 ${
+            reducedMotion ? "" : "transition-colors duration-[1600ms]"
+          }`}
+          style={{
+            background: `radial-gradient(ellipse at 50% 50%, ${
+              (ALL_LAYERS[bgLayerIdx] ?? CORE_LAYER).floorGlowHex
+            } 0%, transparent 72%)`,
+          }}
+        />
         <div ref={containerRef} className="relative z-10 w-full h-full" />
       </div>
     );

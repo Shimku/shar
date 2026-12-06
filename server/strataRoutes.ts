@@ -1,20 +1,21 @@
+import crypto from "crypto";
 import type { Express, NextFunction, Request, Response } from "express";
-import { eq } from "drizzle-orm";
-import { strataSounds } from "../drizzle/schema";
-import { SOUND_SLOT_KEYS, type PowerUpDef } from "../shared/strata";
-import { getDb } from "./db";
+import { SOUND_SLOT_MAP, normalizeSoundSlotKey, type PowerUpDef } from "../shared/strata";
 import { storageGetSignedUrl, storagePutPublic } from "./storage";
 import {
+  addSoundVariant,
   buyPowerUp,
-  claimKindHonour,
   claimKindLink,
   createHostToken,
   createKindLink,
+  deleteSlotSoundVariants,
+  deleteSoundVariant,
   exportRoundSummaryCsv,
   getAboutLedger,
   getGameState,
   getHostDashboard,
   getKindLinkInfo,
+  getSoundVariantById,
   getStampImageBinary,
   hostCreateNewRound,
   hostForceNextLayer,
@@ -26,15 +27,15 @@ import {
   hostUpdateCopy,
   hostWipeGraffiti,
   listPublicPlayers,
-  listSoundSlots,
+  listSoundSlotsPayload,
   processBatch,
   recordMetricLatency,
   refillPaintTank,
   reportNickname,
-  reviewStamp,
+  setSoundSlotVolume,
   setWinnerPrizeChoice,
-  startOddOneOut,
-  submitOddOneOut,
+  startQuickGame,
+  submitQuickGame,
   submitStamp,
   updateNickname,
   verifyHostPin,
@@ -84,9 +85,9 @@ function withLatencyTracking(
     const start = Date.now();
     handler(req, res)
       .catch((err) => {
-        console.error("[Strata API Error]", req.path, err);
+        console.error("[Shar API Error]", req.path, err);
         if (!res.headersSent) {
-          res.status(500).json({ ok: false, error: "Server error. Please retry." });
+          res.status(500).json({ ok: false, error: "Server error. Retry." });
         }
       })
       .finally(() => {
@@ -128,7 +129,7 @@ export function registerStrataRoutes(app: Express) {
     })
   );
 
-  // Authoritative batched taps + graffiti brush strokes (single DB transaction, idempotent)
+  // Authoritative batched taps, freehand draw strokes & own-stroke erasures
   app.post(
     "/api/strata/batch",
     withLatencyTracking(async (req, res) => {
@@ -147,14 +148,14 @@ export function registerStrataRoutes(app: Express) {
         batchId,
         sinceVersion: typeof body.sinceVersion === "number" ? body.sinceVersion : undefined,
         taps: Array.isArray(body.taps) ? body.taps : [],
-        paintStrokes: Array.isArray(body.paintStrokes) ? body.paintStrokes : [],
+        drawStrokes: Array.isArray(body.drawStrokes) ? body.drawStrokes : [],
+        eraseOps: Array.isArray(body.eraseOps) ? body.eraseOps : [],
       });
 
       res.set("Cache-Control", "no-store").json(result);
     })
   );
 
-  // Player nickname update
   app.post(
     "/api/strata/player/nickname",
     withLatencyTracking(async (req, res) => {
@@ -168,7 +169,6 @@ export function registerStrataRoutes(app: Express) {
     })
   );
 
-  // Public player list (for nickname reporting)
   app.get(
     "/api/strata/players",
     withLatencyTracking(async (_req, res) => {
@@ -177,7 +177,6 @@ export function registerStrataRoutes(app: Express) {
     })
   );
 
-  // Report a nickname
   app.post(
     "/api/strata/report",
     withLatencyTracking(async (req, res) => {
@@ -195,7 +194,6 @@ export function registerStrataRoutes(app: Express) {
     })
   );
 
-  // Winner prize choice (Keep / Charity / Split)
   app.post(
     "/api/strata/winner/choice",
     withLatencyTracking(async (req, res) => {
@@ -215,7 +213,6 @@ export function registerStrataRoutes(app: Express) {
     })
   );
 
-  // Power-up purchase (coins or demo paid)
   app.post(
     "/api/strata/workshop/buy",
     withLatencyTracking(async (req, res) => {
@@ -237,50 +234,46 @@ export function registerStrataRoutes(app: Express) {
     })
   );
 
-  // Workshop: Odd One Out
+  // Earn: 4 random quick mini-games (+30 coins)
   app.post(
-    "/api/strata/workshop/odd/start",
+    "/api/strata/workshop/game/start",
     withLatencyTracking(async (req, res) => {
       const { deviceId } = req.body || {};
       if (typeof deviceId !== "string" || !deviceId.trim()) {
         res.status(400).json({ ok: false, error: "Missing deviceId." });
         return;
       }
-      const out = await startOddOneOut(deviceId.slice(0, 64));
+      const out = await startQuickGame(deviceId.slice(0, 64));
       res.status(out.ok ? 200 : 429).json(out);
     })
   );
 
   app.post(
-    "/api/strata/workshop/odd/submit",
+    "/api/strata/workshop/game/submit",
     withLatencyTracking(async (req, res) => {
-      const { deviceId, attemptToken, picks } = req.body || {};
-      if (
-        typeof deviceId !== "string" ||
-        typeof attemptToken !== "string" ||
-        !Array.isArray(picks)
-      ) {
+      const { deviceId, attemptToken, picks, reactionTimesMs } = req.body || {};
+      if (typeof deviceId !== "string" || typeof attemptToken !== "string") {
         res.status(400).json({ ok: false, error: "Invalid submission." });
         return;
       }
-      const out = await submitOddOneOut(deviceId.slice(0, 64), attemptToken, picks);
+      const out = await submitQuickGame(deviceId.slice(0, 64), attemptToken, {
+        picks: Array.isArray(picks) ? picks : undefined,
+        reactionTimesMs: Array.isArray(reactionTimesMs) ? reactionTimesMs : undefined,
+      });
       res.status(out.ok ? 200 : 400).json(out);
     })
   );
 
-  // Workshop: Kind Links & Honour
+  // Earn: Shar Link (+50 each)
   app.post(
     "/api/strata/workshop/kind/create",
     withLatencyTracking(async (req, res) => {
-      const { deviceId, promptIndex } = req.body || {};
+      const { deviceId } = req.body || {};
       if (typeof deviceId !== "string" || !deviceId.trim()) {
         res.status(400).json({ ok: false, error: "Missing deviceId." });
         return;
       }
-      const out = await createKindLink(
-        deviceId.slice(0, 64),
-        typeof promptIndex === "number" ? promptIndex : undefined
-      );
+      const out = await createKindLink(deviceId.slice(0, 64));
       res.json(out);
     })
   );
@@ -290,7 +283,7 @@ export function registerStrataRoutes(app: Express) {
     withLatencyTracking(async (req, res) => {
       const info = await getKindLinkInfo(req.params.token);
       if (!info) {
-        res.status(404).json({ ok: false, error: "Kind Link not found." });
+        res.status(404).json({ ok: false, error: "Link not found." });
         return;
       }
       res.json({ ok: true, ...info });
@@ -310,21 +303,7 @@ export function registerStrataRoutes(app: Express) {
     })
   );
 
-  app.post(
-    "/api/strata/workshop/kind/honour",
-    withLatencyTracking(async (req, res) => {
-      const { deviceId } = req.body || {};
-      if (typeof deviceId !== "string" || !deviceId.trim()) {
-        res.status(400).json({ ok: false, error: "Missing deviceId." });
-        return;
-      }
-      const out = await claimKindHonour(deviceId.slice(0, 64));
-      res.status(out.ok ? 200 : 429).json(out);
-    })
-  );
-
-  // Graffiti Stamp submission
-  // Paint tank refill (15 coins + 1p sponsor match)
+  // Ink tank refill (15 coins)
   app.post(
     "/api/strata/paint/refill",
     withLatencyTracking(async (req, res) => {
@@ -338,11 +317,11 @@ export function registerStrataRoutes(app: Express) {
     })
   );
 
-  // Single-tile Stamp submission (20 coins or 0.49 GBP demo)
+  // Instant single-tile Stamp placement (no host approval)
   app.post(
     "/api/strata/stamp",
     withLatencyTracking(async (req, res) => {
-      const { deviceId, centerCellIndex, quantisedCells, previewDataUrl, method } = req.body || {};
+      const { deviceId, centerCellIndex, previewDataUrl, method } = req.body || {};
       if (
         typeof deviceId !== "string" ||
         typeof centerCellIndex !== "number" ||
@@ -354,7 +333,6 @@ export function registerStrataRoutes(app: Express) {
       const out = await submitStamp({
         deviceId: deviceId.slice(0, 64),
         centerCellIndex,
-        quantisedCells: Array.isArray(quantisedCells) ? quantisedCells : [],
         previewDataUrl,
         method: method === "demo_paid" ? "demo_paid" : "coins",
       });
@@ -362,7 +340,6 @@ export function registerStrataRoutes(app: Express) {
     })
   );
 
-  // Serve approved single-tile stamp image as binary PNG/JPEG (cached)
   app.get(
     "/api/strata/stamps/:id/image",
     withLatencyTracking(async (req, res) => {
@@ -383,7 +360,6 @@ export function registerStrataRoutes(app: Express) {
     })
   );
 
-  // Public About Ledger
   app.get(
     "/api/strata/about-ledger",
     withLatencyTracking(async (_req, res) => {
@@ -392,47 +368,28 @@ export function registerStrataRoutes(app: Express) {
     })
   );
 
-  // Public Sound Slots list (for client audio engine)
+  // Public Sound Slots list (variants + per-slot volume)
   app.get(
     "/api/strata/sounds",
     withLatencyTracking(async (_req, res) => {
-      const rows = await listSoundSlots();
-      const slots: Record<
-        string,
-        { slotKey: string; audioUrl: string; publicUrl: string; fileName: string; sizeBytes: number }
-      > = {};
-      for (const r of rows) {
-        slots[r.slotKey] = {
-          slotKey: r.slotKey,
-          audioUrl: `/api/strata/sounds/${encodeURIComponent(r.slotKey)}/audio`,
-          publicUrl: r.publicUrl,
-          fileName: r.fileName,
-          sizeBytes: r.sizeBytes,
-        };
-      }
+      const slots = await listSoundSlotsPayload();
       res.set("Cache-Control", "no-store").json({ ok: true, slots });
     })
   );
 
-  // Stream / redirect uploaded sound audio so it works in localhost, Preview, and Published
   app.get(
-    "/api/strata/sounds/:slotKey/audio",
+    "/api/strata/sounds/variant/:id/audio",
     withLatencyTracking(async (req, res) => {
-      const db = await getDb();
-      if (!db) {
-        res.status(503).end();
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).end();
         return;
       }
-      const rows = await db
-        .select()
-        .from(strataSounds)
-        .where(eq(strataSounds.slotKey, req.params.slotKey))
-        .limit(1);
-      if (rows.length === 0) {
-        res.status(404).json({ ok: false, error: "Sound slot empty." });
+      const row = await getSoundVariantById(id);
+      if (!row) {
+        res.status(404).json({ ok: false, error: "Sound not found." });
         return;
       }
-      const row = rows[0];
       try {
         const signed = await storageGetSignedUrl(row.storageKey, 600);
         res.redirect(302, signed);
@@ -561,21 +518,6 @@ export function registerStrataRoutes(app: Express) {
   );
 
   app.post(
-    "/api/strata/host/stamps/:id/review",
-    requireHost,
-    withLatencyTracking(async (req, res) => {
-      const id = Number(req.params.id);
-      const approve = Boolean(req.body?.approve);
-      if (!Number.isInteger(id)) {
-        res.status(400).json({ ok: false, error: "Invalid stamp id." });
-        return;
-      }
-      const out = await reviewStamp(id, approve);
-      res.status(out.ok ? 200 : 400).json(out);
-    })
-  );
-
-  app.post(
     "/api/strata/host/graffiti/wipe",
     requireHost,
     withLatencyTracking(async (req, res) => {
@@ -622,14 +564,14 @@ export function registerStrataRoutes(app: Express) {
     })
   );
 
-  // Sound Slots Upload & Delete (protected by Host PIN)
+  // Sound Slots Multi-Variant Upload, Delete & Per-Slot Volume (Host PIN)
   app.post(
     "/api/strata/host/sounds/:slotKey",
     requireHost,
     withLatencyTracking(async (req, res) => {
-      const slotKey = req.params.slotKey;
-      if (!SOUND_SLOT_KEYS.includes(slotKey)) {
-        res.status(400).json({ ok: false, error: "Unknown sound slot key." });
+      const normKey = normalizeSoundSlotKey(req.params.slotKey);
+      if (!SOUND_SLOT_MAP[normKey]) {
+        res.status(400).json({ ok: false, error: "Unknown sound slot." });
         return;
       }
       const { dataBase64, fileName, mimeType } = req.body || {};
@@ -647,58 +589,67 @@ export function registerStrataRoutes(app: Express) {
       ];
       const cleanMime = typeof mimeType === "string" ? mimeType.toLowerCase() : "audio/mpeg";
       if (!allowedMimes.includes(cleanMime)) {
-        res.status(400).json({ ok: false, error: "Please upload an MP3 or WAV file." });
+        res.status(400).json({ ok: false, error: "Upload an MP3 or WAV file." });
         return;
       }
       const rawB64 = dataBase64.includes(",") ? dataBase64.split(",")[1] : dataBase64;
       const buffer = Buffer.from(rawB64, "base64");
       if (buffer.length === 0 || buffer.length > 10 * 1024 * 1024) {
-        res.status(400).json({ ok: false, error: "Audio file must be under 10 MB." });
+        res.status(400).json({ ok: false, error: "File must be under 10 MB." });
         return;
       }
 
       const ext = cleanMime.includes("wav") ? "wav" : "mp3";
+      const suffix = crypto.randomBytes(4).toString("hex");
       const uploaded = await storagePutPublic(
-        `strata/sounds/${slotKey}.${ext}`,
+        `shar/sounds/${normKey}/${Date.now()}_${suffix}.${ext}`,
         buffer,
         cleanMime
       );
 
-      const db = await getDb();
-      if (!db) throw new Error("Database unavailable");
-
-      const safeFileName = (typeof fileName === "string" ? fileName : `${slotKey}.${ext}`).slice(
+      const safeFileName = (typeof fileName === "string" ? fileName : `${normKey}.${ext}`).slice(
         0,
         160
       );
 
-      await db
-        .insert(strataSounds)
-        .values({
-          slotKey,
-          storageKey: uploaded.key,
-          publicUrl: uploaded.url,
-          mimeType: cleanMime,
-          fileName: safeFileName,
-          sizeBytes: buffer.length,
-        })
-        .onDuplicateKeyUpdate({
-          set: {
-            storageKey: uploaded.key,
-            publicUrl: uploaded.url,
-            mimeType: cleanMime,
-            fileName: safeFileName,
-            sizeBytes: buffer.length,
-          },
-        });
-
-      res.json({
-        ok: true,
-        slotKey,
-        audioUrl: `/api/strata/sounds/${encodeURIComponent(slotKey)}/audio`,
+      const variant = await addSoundVariant({
+        slotKey: normKey,
+        storageKey: uploaded.key,
+        publicUrl: uploaded.url,
+        mimeType: cleanMime,
         fileName: safeFileName,
         sizeBytes: buffer.length,
       });
+
+      res.json({ ok: true, variant });
+    })
+  );
+
+  app.put(
+    "/api/strata/host/sounds/:slotKey/volume",
+    requireHost,
+    withLatencyTracking(async (req, res) => {
+      const vol = Number(req.body?.volume);
+      if (!Number.isFinite(vol)) {
+        res.status(400).json({ ok: false, error: "Invalid volume." });
+        return;
+      }
+      const out = await setSoundSlotVolume(req.params.slotKey, vol);
+      res.status(out.ok ? 200 : 400).json(out);
+    })
+  );
+
+  app.delete(
+    "/api/strata/host/sounds/variant/:id",
+    requireHost,
+    withLatencyTracking(async (req, res) => {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ ok: false, error: "Invalid variant id." });
+        return;
+      }
+      const out = await deleteSoundVariant(id);
+      res.json(out);
     })
   );
 
@@ -706,11 +657,8 @@ export function registerStrataRoutes(app: Express) {
     "/api/strata/host/sounds/:slotKey",
     requireHost,
     withLatencyTracking(async (req, res) => {
-      const slotKey = req.params.slotKey;
-      const db = await getDb();
-      if (!db) throw new Error("Database unavailable");
-      await db.delete(strataSounds).where(eq(strataSounds.slotKey, slotKey));
-      res.json({ ok: true, slotKey });
+      const out = await deleteSlotSoundVariants(req.params.slotKey);
+      res.json(out);
     })
   );
 }

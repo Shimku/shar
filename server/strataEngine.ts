@@ -1,11 +1,11 @@
 import crypto from "crypto";
-import { and, desc, eq, gt, gte, lt, lte, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, gte, inArray, lt, lte, sql } from "drizzle-orm";
 import {
   strataBatches,
   strataDeltas,
+  strataDrawStrokes,
   strataEvents,
   strataKindClaims,
-  strataKindHonours,
   strataKindLinks,
   strataMetrics,
   strataOddAttempts,
@@ -13,29 +13,31 @@ import {
   strataPurchases,
   strataReports,
   strataRounds,
-  strataSounds,
+  strataSoundSettings,
+  strataSoundVariants,
   strataStamps,
   type StrataPlayer,
   type StrataRound,
 } from "../drizzle/schema";
 import {
   CHISEL_CHARGES_PER_BUY,
-  CHISEL_DAMAGE,
   COIN_SPONSOR_MATCH_PENCE,
   COMBO_MILESTONES,
   COMBO_WINDOW_MS,
-  CORE_CELL_INDEX,
-  GRAFFITI_PLAYER_SHARE_CAP,
-  KIND_HONOUR_MAX_PER_HOUR,
+  DRAW_TEX_SIZE,
+  INK_TANK_MAX,
   KIND_LINK_MAX_PER_HOUR,
-  KIND_PROMPTS,
   MAX_TAPS_PER_SECOND,
-  ODD_COOLDOWN_MS,
+  MINI_GAME_COOLDOWN_MS,
+  MINI_GAME_REWARD_COINS,
+  MINI_GAME_TYPES,
   PAINT_REFILL_COIN_COST,
-  PAINT_TANK_MAX,
   POWERUP_MAP,
+  SHAR_LINK_REWARD_COINS,
   SHELL_LAYERS,
-  SHOCKWAVE_RING_COUNT,
+  SHOCKWAVE_BREAK_COUNT,
+  SOUND_SLOT_DEFS,
+  SOUND_SLOT_MAP,
   SPONSOR_MATCH_LABEL,
   STAMP_COIN_COST,
   SURGE_DURATION_MS,
@@ -46,13 +48,22 @@ import {
   computeCurrentLayer,
   computeDemoDefaultBalance,
   computeRefilledPaintTank,
+  computeStrokeInkCost,
   createEmptyGraffiti,
   createInitialCellHp,
   generateClaimCode,
   generateFriendlyNickname,
+  getGoldbergCell,
+  getLayerForCell,
   getNearestCellsInLayer,
+  normalizeSoundSlotKey,
   sanitiseNickname,
   uint8ToBase64,
+  type BatchDrawStrokeInput,
+  type BatchEraseOpInput,
+  type DrawBrushSize,
+  type DrawStrokeItem,
+  type MiniGameType,
   type PowerUpDef,
 } from "../shared/strata";
 import { getDb } from "./db";
@@ -98,7 +109,6 @@ function parseJsonSafe<T>(raw: string | null | undefined, fallback: T): T {
 
 export async function recordMetricLatency(latencyMs: number): Promise<void> {
   try {
-    // Sample ~20% of requests (plus all slow >500ms requests) to avoid saturating the DB pool
     if (latencyMs < 500 && Math.random() > 0.2) return;
     const db = await getDb();
     if (!db) return;
@@ -107,7 +117,6 @@ export async function recordMetricLatency(latencyMs: number): Promise<void> {
       latencyMs: Math.max(0, Math.min(60000, Math.round(latencyMs))),
       createdAt: now,
     });
-    // Opportunistic cleanup (~2% of writes)
     if (Math.random() < 0.02) {
       await db.delete(strataMetrics).where(lt(strataMetrics.createdAt, now - 5 * 60 * 1000));
     }
@@ -134,7 +143,6 @@ export async function ensureCurrentRound(): Promise<StrataRound> {
       .where(eq(strataRounds.id, existing[0].id));
   }
 
-  // Seed initial demo round cleanly (1x base HP so first tap breaks Glass immediately)
   const bal = computeDemoDefaultBalance();
   const cellHp = createInitialCellHp(bal.layerMaxHp);
   const graffiti = createEmptyGraffiti();
@@ -155,8 +163,8 @@ export async function ensureCurrentRound(): Promise<StrataRound> {
       coreMaxHp: bal.coreMaxHp,
       graffitiB64: uint8ToBase64(graffiti),
       graffitiOwnersJson: "{}",
-      prizeText: "A mystery prize from the host",
-      charityName: "A charity chosen by the crowd",
+      prizeText: "Host prize",
+      charityName: "Charity",
     })
     .$returningId();
 
@@ -169,7 +177,7 @@ export async function ensureCurrentRound(): Promise<StrataRound> {
   await db.insert(strataEvents).values({
     roundId: inserted.id,
     kind: "round_start",
-    message: "New sphere ready. Break it together.",
+    message: "New sphere ready.",
     actorNickname: null,
   });
 
@@ -206,7 +214,7 @@ export async function ensurePlayer(
       deviceId,
       nickname,
       pendingToastsJson: "[]",
-      paintTank: PAINT_TANK_MAX,
+      paintTank: INK_TANK_MAX,
       paintTankUpdatedAt: now,
       isSim,
       lastSeenAt: now,
@@ -224,28 +232,6 @@ export async function ensurePlayer(
     .where(and(eq(strataPlayers.roundId, roundId), eq(strataPlayers.deviceId, deviceId)))
     .limit(1);
   return rows[0];
-}
-
-async function queuePlayerToastTx(
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  tx: any,
-  roundId: number,
-  deviceId: string,
-  message: string
-) {
-  const rows = await tx
-    .select()
-    .from(strataPlayers)
-    .where(and(eq(strataPlayers.roundId, roundId), eq(strataPlayers.deviceId, deviceId)))
-    .limit(1);
-  if (rows.length === 0) return;
-  const list = parseJsonSafe<string[]>(rows[0].pendingToastsJson, []);
-  list.push(message);
-  const trimmed = list.slice(-8);
-  await tx
-    .update(strataPlayers)
-    .set({ pendingToastsJson: JSON.stringify(trimmed) })
-    .where(eq(strataPlayers.id, rows[0].id));
 }
 
 export async function getCharityTotalPence(roundId?: number): Promise<number> {
@@ -328,9 +314,25 @@ export async function getStampImageBinary(
   return { mimeType, buffer: Buffer.from(match[2], "base64") };
 }
 
+function strokeHitsPoint(points: number[], x: number, y: number, radius: number): boolean {
+  const rSq = radius * radius;
+  for (let i = 0; i < points.length; i += 2) {
+    const dx = points[i] - x;
+    const dy = points[i + 1] - y;
+    if (dx * dx + dy * dy <= rSq) return true;
+    if (i >= 2) {
+      const mx = (points[i] + points[i - 2]) * 0.5;
+      const my = (points[i + 1] + points[i - 1]) * 0.5;
+      const mdx = mx - x;
+      const mdy = my - y;
+      if (mdx * mdx + mdy * mdy <= rSq) return true;
+    }
+  }
+  return false;
+}
+
 /**
- * Autoscale-safe simulated crowd tick. Guarded by row lock & DB timestamp so
- * multiple instances never double-tick the simulated crowd.
+ * Autoscale-safe simulated crowd tick. Guarded by row lock & DB timestamp.
  */
 export async function maybeTickSimulatedCrowd(roundId: number): Promise<void> {
   const db = await requireDb();
@@ -355,10 +357,11 @@ export async function maybeTickSimulatedCrowd(roundId: number): Promise<void> {
     const cellHp = base64ToUint8(round.cellHpB64);
     const graffiti = base64ToUint8(round.graffitiB64);
     const graffitiOwners = parseJsonSafe<Record<string, string>>(round.graffitiOwnersJson, {});
-    const surgeMult = Number(round.surgeEndsAt) > now ? 2 : 1;
+    const surgeActive = Number(round.surgeEndsAt) > now;
 
     const hpChangesMap = new Map<number, number>();
     const paintChangesMap = new Map<number, number>();
+    const brokenCells: number[] = [];
     let currentLayer = round.currentLayer;
     let coreHp = round.coreHp;
     let status: StrataRound["status"] = round.status;
@@ -368,7 +371,6 @@ export async function maybeTickSimulatedCrowd(roundId: number): Promise<void> {
     let claimCode = round.claimCode;
     let completedAt = round.completedAt;
 
-    // Ensure a subset of sim players exist for attribution
     const activeSimIdx = Math.floor(Math.random() * simCount) + 1;
     const simDeviceId = `sim_bot_${activeSimIdx}`;
     const simName = `Sim ${["Otter", "Finch", "Badger", "Heron", "Fox", "Wren", "Seal", "Owl", "Hare", "Lynx"][(activeSimIdx - 1) % 10]} ${activeSimIdx}`.slice(0, 16);
@@ -388,6 +390,8 @@ export async function maybeTickSimulatedCrowd(roundId: number): Promise<void> {
           deviceId: simDeviceId,
           nickname: simName,
           pendingToastsJson: "[]",
+          paintTank: INK_TANK_MAX,
+          paintTankUpdatedAt: now,
           isSim: true,
           lastSeenAt: now,
         })
@@ -405,7 +409,6 @@ export async function maybeTickSimulatedCrowd(roundId: number): Promise<void> {
 
       if (currentLayer < SHELL_LAYERS.length) {
         const layer = SHELL_LAYERS[currentLayer];
-        // Find alive cells in current layer
         const alive: number[] = [];
         for (let i = layer.startIndex; i < layer.startIndex + layer.cellCount; i++) {
           if (cellHp[i] > 0) alive.push(i);
@@ -415,11 +418,12 @@ export async function maybeTickSimulatedCrowd(roundId: number): Promise<void> {
           continue;
         }
         const target = alive[Math.floor(Math.random() * alive.length)];
-        const nextHp = Math.max(0, cellHp[target] - surgeMult);
+        const nextHp = surgeActive ? 0 : Math.max(0, cellHp[target] - 1);
         cellHp[target] = nextHp;
         hpChangesMap.set(target, nextHp);
 
         if (nextHp === 0) {
+          brokenCells.push(target);
           if (graffiti[target] !== 0) {
             graffiti[target] = 0;
             delete graffitiOwners[String(target)];
@@ -431,13 +435,13 @@ export async function maybeTickSimulatedCrowd(roundId: number): Promise<void> {
             await tx.insert(strataEvents).values({
               roundId: round.id,
               kind: "layer_break",
-              message: `${simName} broke the ${layer.name} layer`,
+              message: `${simName} broke ${layer.name}`,
               actorNickname: simName,
             });
           }
         }
       } else if (currentLayer === 5 && coreHp > 0) {
-        coreHp = Math.max(0, coreHp - surgeMult);
+        coreHp = Math.max(0, coreHp - (surgeActive ? 3 : 1));
         if (coreHp === 0) {
           status = "completed";
           currentLayer = 6;
@@ -457,6 +461,19 @@ export async function maybeTickSimulatedCrowd(roundId: number): Promise<void> {
     }
 
     const nextVersion = round.version + 1;
+    if (brokenCells.length > 0) {
+      await tx
+        .update(strataDrawStrokes)
+        .set({ erased: true, version: nextVersion })
+        .where(
+          and(
+            eq(strataDrawStrokes.roundId, round.id),
+            eq(strataDrawStrokes.erased, false),
+            inArray(strataDrawStrokes.cellIndex, brokenCells)
+          )
+        );
+    }
+
     await tx
       .update(strataRounds)
       .set({
@@ -492,7 +509,6 @@ export async function maybeTickSimulatedCrowd(roundId: number): Promise<void> {
       })
       .where(eq(strataPlayers.id, simPlayerId));
 
-    // Also touch a few other sim bots' lastSeenAt so player counts reflect sim crowd
     if (nextVersion % 4 === 0) {
       for (let s = 1; s <= Math.min(simCount, 25); s++) {
         const sid = `sim_bot_${s}`;
@@ -504,6 +520,8 @@ export async function maybeTickSimulatedCrowd(roundId: number): Promise<void> {
             deviceId: sid,
             nickname: sname,
             pendingToastsJson: "[]",
+            paintTank: INK_TANK_MAX,
+            paintTankUpdatedAt: now,
             isSim: true,
             lastSeenAt: now,
           })
@@ -517,8 +535,30 @@ export interface CompactDeltaOrSnapshot {
   mode: "delta" | "snapshot";
   hpChanges?: [number, number][];
   paintChanges?: [number, number][];
+  drawStrokeChanges?: DrawStrokeItem[];
   cellHpB64?: string;
   graffitiB64?: string;
+  drawStrokes?: DrawStrokeItem[];
+}
+
+function mapStrokeRow(row: {
+  id: number;
+  cellIndex: number;
+  deviceId: string;
+  colorIndex: number;
+  brushSize: number;
+  pointsJson: string;
+  erased: boolean;
+}): DrawStrokeItem {
+  return {
+    id: row.id,
+    cellIndex: row.cellIndex,
+    deviceId: row.deviceId,
+    colorIndex: row.colorIndex,
+    brushSize: row.brushSize === 2 ? 2 : 1,
+    points: row.erased ? [] : parseJsonSafe<number[]>(row.pointsJson, []),
+    erased: row.erased,
+  };
 }
 
 async function buildSyncPayload(
@@ -534,15 +574,35 @@ async function buildSyncPayload(
     round.version - sinceVersion <= 80
   ) {
     if (sinceVersion === round.version) {
-      return { mode: "delta", hpChanges: [], paintChanges: [] };
+      return { mode: "delta", hpChanges: [], paintChanges: [], drawStrokeChanges: [] };
     }
-    const deltas = await db
-      .select()
-      .from(strataDeltas)
-      .where(and(eq(strataDeltas.roundId, round.id), gt(strataDeltas.version, sinceVersion)))
-      .orderBy(strataDeltas.version);
+    const [deltas, strokeRows] = await Promise.all([
+      db
+        .select()
+        .from(strataDeltas)
+        .where(and(eq(strataDeltas.roundId, round.id), gt(strataDeltas.version, sinceVersion)))
+        .orderBy(strataDeltas.version),
+      db
+        .select({
+          id: strataDrawStrokes.id,
+          cellIndex: strataDrawStrokes.cellIndex,
+          deviceId: strataDrawStrokes.deviceId,
+          colorIndex: strataDrawStrokes.colorIndex,
+          brushSize: strataDrawStrokes.brushSize,
+          pointsJson: strataDrawStrokes.pointsJson,
+          erased: strataDrawStrokes.erased,
+        })
+        .from(strataDrawStrokes)
+        .where(
+          and(
+            eq(strataDrawStrokes.roundId, round.id),
+            gt(strataDrawStrokes.version, sinceVersion)
+          )
+        )
+        .orderBy(asc(strataDrawStrokes.id))
+        .limit(600),
+    ]);
 
-    // Ensure contiguous coverage from sinceVersion + 1
     if (deltas.length > 0 && deltas[0].version <= sinceVersion + 1) {
       const hpMap = new Map<number, number>();
       const paintMap = new Map<number, number>();
@@ -552,21 +612,42 @@ async function buildSyncPayload(
         const pPairs = parseJsonSafe<[number, number][]>(d.paintChangesJson, []);
         for (const [idx, val] of pPairs) paintMap.set(idx, val);
       }
-      // If delta grew too big (> 220 entries), snapshot is more compact
       if (hpMap.size + paintMap.size <= 220) {
         return {
           mode: "delta",
           hpChanges: Array.from(hpMap.entries()),
           paintChanges: Array.from(paintMap.entries()),
+          drawStrokeChanges: strokeRows.map(mapStrokeRow),
         };
       }
     }
   }
 
+  const cellHp = base64ToUint8(round.cellHpB64);
+  const allStrokeRows = await db
+    .select({
+      id: strataDrawStrokes.id,
+      cellIndex: strataDrawStrokes.cellIndex,
+      deviceId: strataDrawStrokes.deviceId,
+      colorIndex: strataDrawStrokes.colorIndex,
+      brushSize: strataDrawStrokes.brushSize,
+      pointsJson: strataDrawStrokes.pointsJson,
+      erased: strataDrawStrokes.erased,
+    })
+    .from(strataDrawStrokes)
+    .where(and(eq(strataDrawStrokes.roundId, round.id), eq(strataDrawStrokes.erased, false)))
+    .orderBy(asc(strataDrawStrokes.id))
+    .limit(3000);
+
+  const liveStrokes = allStrokeRows
+    .filter((s) => s.cellIndex >= 0 && s.cellIndex < TOTAL_SHELL_CELLS && cellHp[s.cellIndex] > 0)
+    .map(mapStrokeRow);
+
   return {
     mode: "snapshot",
     cellHpB64: round.cellHpB64,
     graffitiB64: round.graffitiB64,
+    drawStrokes: liveStrokes,
   };
 }
 
@@ -597,7 +678,6 @@ export async function getGameState(opts: {
     }
   }
 
-  // If client was on a different round, force full snapshot
   const effectiveSince =
     opts.roundId && opts.roundId !== round.id ? undefined : opts.sinceVersion;
 
@@ -616,10 +696,8 @@ export async function getGameState(opts: {
     paintTank: number;
     paintTankMax: number;
     paintNextRefillInMs: number;
-    oddOneOutStreak: number;
     oddCooldownRemainingMs: number;
     isRemoved: boolean;
-    pendingStampStatus: "none" | "pending";
     toasts: string[];
   } | null = null;
 
@@ -627,7 +705,6 @@ export async function getGameState(opts: {
     const player = await ensurePlayer(round.id, opts.deviceId, opts.nickname, false);
     const toasts = parseJsonSafe<string[]>(player.pendingToastsJson, []);
 
-    // Update lastSeenAt and clear delivered toasts
     await db
       .update(strataPlayers)
       .set({
@@ -636,22 +713,10 @@ export async function getGameState(opts: {
       })
       .where(eq(strataPlayers.id, player.id));
 
-    const pendingStamps = await db
-      .select({ id: strataStamps.id })
-      .from(strataStamps)
-      .where(
-        and(
-          eq(strataStamps.roundId, round.id),
-          eq(strataStamps.deviceId, opts.deviceId),
-          eq(strataStamps.status, "pending")
-        )
-      )
-      .limit(1);
-
-    const oddElapsed = now - Number(player.lastOddOneOutAt || 0);
+    const gameElapsed = now - Number(player.lastOddOneOutAt || 0);
     const oddCooldownRemainingMs =
-      player.lastOddOneOutAt && oddElapsed < ODD_COOLDOWN_MS
-        ? ODD_COOLDOWN_MS - oddElapsed
+      player.lastOddOneOutAt && gameElapsed < MINI_GAME_COOLDOWN_MS
+        ? MINI_GAME_COOLDOWN_MS - gameElapsed
         : 0;
 
     const tankState = computeRefilledPaintTank(
@@ -670,12 +735,10 @@ export async function getGameState(opts: {
       chiselCharges: player.chiselCharges,
       shockwaveCharges: player.shockwaveCharges,
       paintTank: tankState.tank,
-      paintTankMax: PAINT_TANK_MAX,
+      paintTankMax: INK_TANK_MAX,
       paintNextRefillInMs: tankState.nextRefillInMs,
-      oddOneOutStreak: player.oddOneOutStreak,
       oddCooldownRemainingMs,
       isRemoved: player.isRemoved,
-      pendingStampStatus: pendingStamps.length > 0 ? "pending" : "none",
       toasts,
     };
   }
@@ -725,7 +788,6 @@ export async function getGameState(opts: {
     return base;
   }
 
-  // Extra spectator metrics for /screen
   const onlineCutoff = now - 15_000;
   const onlineRows = await db
     .select({
@@ -766,7 +828,6 @@ export async function getGameState(opts: {
     .orderBy(desc(strataEvents.id))
     .limit(12);
 
-  // Estimate live taps/sec from recent delta history (last 5 seconds)
   const fiveSecAgo = new Date(now - 5000);
   const recentDeltas = await db
     .select({ hpChangesJson: strataDeltas.hpChangesJson })
@@ -801,11 +862,6 @@ export interface BatchTapInput {
   useShockwave?: boolean;
 }
 
-export interface BatchPaintInput {
-  cellIndex: number;
-  paletteIndex: number;
-}
-
 export interface ProcessBatchInput {
   roundId?: number;
   deviceId: string;
@@ -813,23 +869,42 @@ export interface ProcessBatchInput {
   batchId: string;
   sinceVersion?: number;
   taps?: BatchTapInput[];
-  paintStrokes?: BatchPaintInput[];
+  drawStrokes?: BatchDrawStrokeInput[];
+  eraseOps?: BatchEraseOpInput[];
+}
+
+function selectShockwaveTargets(cellIndex: number, cellHp: Uint8Array): number[] {
+  const chosen = new Set<number>();
+  if (cellHp[cellIndex] > 0) chosen.add(cellIndex);
+
+  const cell = getGoldbergCell(cellIndex);
+  if (cell) {
+    for (const nIdx of cell.neighbours) {
+      if (chosen.size >= SHOCKWAVE_BREAK_COUNT) break;
+      if (cellHp[nIdx] > 0) chosen.add(nIdx);
+    }
+  }
+  if (chosen.size < SHOCKWAVE_BREAK_COUNT) {
+    const nearby = getNearestCellsInLayer(cellIndex, 18);
+    for (const c of nearby) {
+      if (chosen.size >= SHOCKWAVE_BREAK_COUNT) break;
+      if (cellHp[c] > 0) chosen.add(c);
+    }
+  }
+  return Array.from(chosen);
 }
 
 /**
- * Process a client's batched taps and brush strokes inside ONE database transaction.
- * Idempotent via (roundId, deviceId, batchId). Enforces 8 taps/s rate limit,
- * combo streaks, coins, Chisel/Shockwave/Surge, graffiti cooldown/cap, and single-fire Core break.
+ * Process batched taps, targeted power-ups, freehand draw strokes, and own-stroke erasures
+ * inside ONE database transaction. Idempotent via (roundId, deviceId, batchId).
  */
 export async function processBatch(input: ProcessBatchInput) {
   const db = await requireDb();
   const currentRound = await ensureCurrentRound();
   const now = Date.now();
-  // Ensure player row exists BEFORE acquiring the shared round lock
   await ensurePlayer(currentRound.id, input.deviceId, input.nickname);
 
   const result = await db.transaction(async (tx) => {
-    // Lock per-player row and record idempotency key BEFORE acquiring the shared round row lock
     const playerRows = await tx
       .select()
       .from(strataPlayers)
@@ -846,13 +921,12 @@ export async function processBatch(input: ProcessBatchInput) {
         removed: true,
         round: currentRound,
         player,
-        toasts: ["Your session was removed by the host."],
+        toasts: ["Session removed."],
         shockwaveCells: [] as number[],
         brokenLayers: [] as string[],
       };
     }
 
-    // Idempotency check (runs before acquiring shared round lock)
     try {
       await tx.insert(strataBatches).values({
         roundId: currentRound.id,
@@ -877,7 +951,6 @@ export async function processBatch(input: ProcessBatchInput) {
       throw err;
     }
 
-    // Now acquire the shared round lock for the shortest possible critical section
     const [round] = await tx
       .select()
       .from(strataRounds)
@@ -922,10 +995,11 @@ export async function processBatch(input: ProcessBatchInput) {
     const immediateToasts = parseJsonSafe<string[]>(player.pendingToastsJson, []);
     const hpChangesMap = new Map<number, number>();
     const paintChangesMap = new Map<number, number>();
+    const brokenCells: number[] = [];
     const shockwaveCells: number[] = [];
     const brokenLayers: string[] = [];
 
-    const surgeMult = Number(round.surgeEndsAt || 0) > now ? 2 : 1;
+    const surgeActive = Number(round.surgeEndsAt || 0) > now;
     let stateMutated = false;
 
     const taps = Array.isArray(input.taps) ? input.taps.slice(0, 24) : [];
@@ -933,13 +1007,11 @@ export async function processBatch(input: ProcessBatchInput) {
     for (let i = 0; i < taps.length; i++) {
       if (status !== "active") break;
       const tap = taps[i];
-      // Clamp client tap timestamp within a safe window around server time
       const tapTs =
         typeof tap.ts === "number" && Number.isFinite(tap.ts)
           ? Math.max(now - 30_000, Math.min(now, tap.ts))
           : now;
 
-      // Authoritative 8 taps/sec rate limit (drop extras silently)
       if (pRateStart === 0 || tapTs - pRateStart >= 1000) {
         pRateStart = tapTs;
         pRateCount = 0;
@@ -949,7 +1021,6 @@ export async function processBatch(input: ProcessBatchInput) {
       }
       pRateCount++;
 
-      // Combo & Coins calculation
       if (pLastTapAt > 0 && tapTs - pLastTapAt <= COMBO_WINDOW_MS) {
         pCombo += 1;
       } else {
@@ -972,46 +1043,46 @@ export async function processBatch(input: ProcessBatchInput) {
       if (milestoneBonus) {
         pCoins += milestoneBonus;
         pCoinsEarned += milestoneBonus;
-        immediateToasts.push(`x${pCombo} streak! +${milestoneBonus} coins`);
+        immediateToasts.push(`x${pCombo} streak, +${milestoneBonus} coins`);
       }
 
-      // Apply damage to current outermost surviving layer only
       if (currentLayer < SHELL_LAYERS.length) {
         const layer = SHELL_LAYERS[currentLayer];
         const idx = tap.cellIndex;
         const inLayer = idx >= layer.startIndex && idx < layer.startIndex + layer.cellCount;
 
         if (inLayer && cellHp[idx] > 0) {
-          let baseDmg = 1;
           let targetCells = [idx];
+          let instantBreak = surgeActive;
 
-          if (pShockwave > 0 && tap.useShockwave !== false) {
+          // Targeted power-ups ONLY fire when explicitly armed by the player
+          if (pShockwave > 0 && tap.useShockwave === true) {
             pShockwave -= 1;
-            const ring = getNearestCellsInLayer(idx, SHOCKWAVE_RING_COUNT + 1);
-            targetCells = ring.filter((c) => cellHp[c] > 0);
+            targetCells = selectShockwaveTargets(idx, cellHp);
             shockwaveCells.push(...targetCells);
-            baseDmg = 2; // Shockwave deals solid ring damage
-          } else if (pChisel > 0 && tap.useChisel !== false) {
+            instantBreak = true;
+          } else if (pChisel > 0 && tap.useChisel === true) {
             pChisel -= 1;
-            baseDmg = CHISEL_DAMAGE;
+            instantBreak = true;
           }
 
-          const dmg = baseDmg * surgeMult;
           for (const cIdx of targetCells) {
             if (cellHp[cIdx] <= 0) continue;
-            const nextHp = Math.max(0, cellHp[cIdx] - dmg);
+            const nextHp = instantBreak ? 0 : Math.max(0, cellHp[cIdx] - 1);
             cellHp[cIdx] = nextHp;
             hpChangesMap.set(cIdx, nextHp);
             stateMutated = true;
 
-            if (nextHp === 0 && graffiti[cIdx] !== 0) {
-              graffiti[cIdx] = 0;
-              delete graffitiOwners[String(cIdx)];
-              paintChangesMap.set(cIdx, 0);
+            if (nextHp === 0) {
+              brokenCells.push(cIdx);
+              if (graffiti[cIdx] !== 0) {
+                graffiti[cIdx] = 0;
+                delete graffitiOwners[String(cIdx)];
+                paintChangesMap.set(cIdx, 0);
+              }
             }
           }
 
-          // Check if layer just collapsed
           let anyAlive = false;
           for (let k = layer.startIndex; k < layer.startIndex + layer.cellCount; k++) {
             if (cellHp[k] > 0) {
@@ -1023,26 +1094,25 @@ export async function processBatch(input: ProcessBatchInput) {
             layersBrokenCount++;
             currentLayer = computeCurrentLayer(cellHp, coreHp);
             brokenLayers.push(layer.name);
-            immediateToasts.push(`You broke the ${layer.name} layer`);
+            immediateToasts.push(`${layer.name} broken`);
             await tx.insert(strataEvents).values({
               roundId: round.id,
               kind: "layer_break",
-              message: `${player.nickname} broke the ${layer.name} layer`,
+              message: `${player.nickname} broke ${layer.name}`,
               actorNickname: player.nickname,
             });
           }
         }
       } else if (currentLayer === 5 && coreHp > 0) {
-        let baseDmg = 1;
-        if (pShockwave > 0 && tap.useShockwave !== false) {
+        let coreStep = surgeActive ? 3 : 1;
+        if (pShockwave > 0 && tap.useShockwave === true) {
           pShockwave -= 1;
-          baseDmg = 6;
-        } else if (pChisel > 0 && tap.useChisel !== false) {
+          coreStep = 15;
+        } else if (pChisel > 0 && tap.useChisel === true) {
           pChisel -= 1;
-          baseDmg = CHISEL_DAMAGE;
+          coreStep = 10;
         }
-        const dmg = baseDmg * surgeMult;
-        coreHp = Math.max(0, coreHp - dmg);
+        coreHp = Math.max(0, coreHp - coreStep);
         stateMutated = true;
 
         if (coreHp === 0 && status === "active") {
@@ -1062,79 +1132,137 @@ export async function processBatch(input: ProcessBatchInput) {
       }
     }
 
-    // Process graffiti brush strokes
-    // Process single-tile paint dabs (one tile per dab, free 20-tile refilling tank; painting never breaks tiles)
-    const paintStrokes = Array.isArray(input.paintStrokes) ? input.paintStrokes.slice(0, 24) : [];
-    let paintedInBatch = 0;
+    const nextVersionCandidate = round.version + 1;
+
+    // Freehand draw strokes (works on ANY exposed intact tile on ANY shell layer; never breaks tiles)
+    const incomingStrokes = Array.isArray(input.drawStrokes) ? input.drawStrokes.slice(0, 32) : [];
+    const acceptedStrokes: {
+      cellIndex: number;
+      colorIndex: number;
+      brushSize: DrawBrushSize;
+      points: number[];
+    }[] = [];
     let sentEmptyTankToast = false;
-    let sentShareCapToast = false;
-    for (const stroke of paintStrokes) {
-      if (status !== "active" || currentLayer >= SHELL_LAYERS.length) break;
-      const paletteIndex = Math.max(0, Math.min(16, Math.round(stroke.paletteIndex)));
-      const c = stroke.cellIndex;
-      const layer = SHELL_LAYERS[currentLayer];
-      if (
-        !Number.isInteger(c) ||
-        c < layer.startIndex ||
-        c >= layer.startIndex + layer.cellCount ||
-        cellHp[c] <= 0
-      ) {
+
+    for (const s of incomingStrokes) {
+      if (status !== "active") break;
+      const c = s.cellIndex;
+      if (!Number.isInteger(c) || c < 0 || c >= TOTAL_SHELL_CELLS || cellHp[c] <= 0) continue;
+      const colorIndex = Math.max(1, Math.min(16, Math.round(Number(s.colorIndex) || 1)));
+      const brushSize: DrawBrushSize = s.brushSize === 2 ? 2 : 1;
+      if (!Array.isArray(s.points) || s.points.length < 2) continue;
+
+      const cleanPts: number[] = [];
+      const limit = Math.min(s.points.length, 160);
+      for (let pi = 0; pi + 1 < limit; pi += 2) {
+        const x = Math.max(0, Math.min(DRAW_TEX_SIZE - 1, Math.round(Number(s.points[pi]) || 0)));
+        const y = Math.max(
+          0,
+          Math.min(DRAW_TEX_SIZE - 1, Math.round(Number(s.points[pi + 1]) || 0))
+        );
+        cleanPts.push(x, y);
+      }
+      if (cleanPts.length < 2) continue;
+
+      const cost = computeStrokeInkCost(cleanPts);
+      if (pPaintTank <= 0) {
+        if (!sentEmptyTankToast) {
+          immediateToasts.push("Ink empty");
+          sentEmptyTankToast = true;
+        }
         continue;
       }
-
-      if (graffiti[c] === paletteIndex) continue;
-
-      if (paletteIndex > 0) {
-        if (pPaintTank <= 0) {
-          if (!sentEmptyTankToast) {
-            immediateToasts.push("Paint tank empty. Wait 3s or refill for 15 coins.");
-            sentEmptyTankToast = true;
-          }
-          continue;
-        }
-        let ownedInLayer = 0;
-        for (let k = layer.startIndex; k < layer.startIndex + layer.cellCount; k++) {
-          if (graffiti[k] > 0 && graffitiOwners[String(k)] === player.deviceId) {
-            ownedInLayer++;
-          }
-        }
-        const maxAllowed = Math.floor(layer.cellCount * GRAFFITI_PLAYER_SHARE_CAP);
-        if (graffitiOwners[String(c)] !== player.deviceId && ownedInLayer + 1 > maxAllowed) {
-          if (!sentShareCapToast) {
-            immediateToasts.push("Give someone else a turn");
-            sentShareCapToast = true;
-          }
-          continue;
-        }
-        if (pPaintTank === PAINT_TANK_MAX) {
-          pPaintTankUpdatedAt = now;
-        }
-        pPaintTank = Math.max(0, pPaintTank - 1);
-        graffiti[c] = paletteIndex;
-        graffitiOwners[String(c)] = player.deviceId;
-        paintedInBatch++;
-      } else {
-        // Eraser is always free and does not consume paint tank
-        graffiti[c] = 0;
-        delete graffitiOwners[String(c)];
+      if (pPaintTank === INK_TANK_MAX) {
+        pPaintTankUpdatedAt = now;
       }
-      paintChangesMap.set(c, paletteIndex);
-      stateMutated = true;
+      pPaintTank = Math.max(0, pPaintTank - cost);
+      acceptedStrokes.push({ cellIndex: c, colorIndex, brushSize, points: cleanPts });
     }
 
-    if (paintedInBatch >= 3 && currentLayer < SHELL_LAYERS.length) {
-      const layer = SHELL_LAYERS[currentLayer];
-      await tx.insert(strataEvents).values({
-        roundId: round.id,
-        kind: "paint",
-        message: `${player.nickname} painted the ${layer.name}`,
-        actorNickname: player.nickname,
-      });
+    if (acceptedStrokes.length > 0) {
+      stateMutated = true;
+      await tx.insert(strataDrawStrokes).values(
+        acceptedStrokes.map((st) => ({
+          roundId: round.id,
+          version: nextVersionCandidate,
+          cellIndex: st.cellIndex,
+          deviceId: player.deviceId,
+          colorIndex: st.colorIndex,
+          brushSize: st.brushSize,
+          pointsJson: JSON.stringify(st.points),
+          erased: false,
+        }))
+      );
+    }
+
+    // Own-stroke eraser (ALWAYS free, erases ONLY strokes owned by player.deviceId)
+    const eraseOps = Array.isArray(input.eraseOps) ? input.eraseOps.slice(0, 32) : [];
+    if (eraseOps.length > 0 && status === "active") {
+      const targetCellsSet = new Set<number>();
+      for (const op of eraseOps) {
+        if (Number.isInteger(op.cellIndex) && op.cellIndex >= 0 && op.cellIndex < TOTAL_SHELL_CELLS) {
+          targetCellsSet.add(op.cellIndex);
+        }
+      }
+      const targetCells = Array.from(targetCellsSet);
+      if (targetCells.length > 0) {
+        const ownStrokes = await tx
+          .select({
+            id: strataDrawStrokes.id,
+            cellIndex: strataDrawStrokes.cellIndex,
+            brushSize: strataDrawStrokes.brushSize,
+            pointsJson: strataDrawStrokes.pointsJson,
+          })
+          .from(strataDrawStrokes)
+          .where(
+            and(
+              eq(strataDrawStrokes.roundId, round.id),
+              eq(strataDrawStrokes.deviceId, player.deviceId),
+              eq(strataDrawStrokes.erased, false),
+              inArray(strataDrawStrokes.cellIndex, targetCells)
+            )
+          );
+
+        const eraseIds: number[] = [];
+        for (const st of ownStrokes) {
+          const pts = parseJsonSafe<number[]>(st.pointsJson, []);
+          const strokePad = st.brushSize === 2 ? 12 : 7;
+          for (const op of eraseOps) {
+            if (op.cellIndex !== st.cellIndex) continue;
+            const radius = Math.max(8, Math.min(48, Number(op.radius) || 18)) + strokePad;
+            if (strokeHitsPoint(pts, Number(op.x) || 64, Number(op.y) || 64, radius)) {
+              eraseIds.push(st.id);
+              break;
+            }
+          }
+        }
+        if (eraseIds.length > 0) {
+          stateMutated = true;
+          await tx
+            .update(strataDrawStrokes)
+            .set({ erased: true, version: nextVersionCandidate })
+            .where(inArray(strataDrawStrokes.id, eraseIds));
+        }
+      }
+    }
+
+    // Clear drawings on any tiles broken in this batch
+    if (brokenCells.length > 0) {
+      await tx
+        .update(strataDrawStrokes)
+        .set({ erased: true, version: nextVersionCandidate })
+        .where(
+          and(
+            eq(strataDrawStrokes.roundId, round.id),
+            eq(strataDrawStrokes.erased, false),
+            inArray(strataDrawStrokes.cellIndex, brokenCells)
+          )
+        );
     }
 
     let nextVersion = round.version;
     if (stateMutated) {
-      nextVersion = round.version + 1;
+      nextVersion = nextVersionCandidate;
       await tx
         .update(strataRounds)
         .set({
@@ -1161,7 +1289,6 @@ export async function processBatch(input: ProcessBatchInput) {
         paintChangesJson: JSON.stringify(Array.from(paintChangesMap.entries())),
       });
 
-      // Prune old deltas periodically to keep table lean
       if (nextVersion % 30 === 0 && nextVersion > 160) {
         await tx
           .delete(strataDeltas)
@@ -1299,9 +1426,8 @@ export async function processBatch(input: ProcessBatchInput) {
       chiselCharges: result.player.chiselCharges,
       shockwaveCharges: result.player.shockwaveCharges,
       paintTank: tankAfter.tank,
-      paintTankMax: PAINT_TANK_MAX,
+      paintTankMax: INK_TANK_MAX,
       paintNextRefillInMs: tankAfter.nextRefillInMs,
-      oddOneOutStreak: result.player.oddOneOutStreak,
       isRemoved: result.player.isRemoved,
       toasts: result.toasts,
     },
@@ -1339,7 +1465,7 @@ export async function reportNickname(
     .limit(1);
 
   if (targetRows.length === 0) {
-    return { ok: false, error: "Player not found in this round." };
+    return { ok: false, error: "Player not found." };
   }
 
   await db.insert(strataReports).values({
@@ -1361,7 +1487,7 @@ export async function setWinnerPrizeChoice(
   const db = await requireDb();
   const round = await ensureCurrentRound();
   if (round.status !== "completed" || round.winnerDeviceId !== deviceId) {
-    return { ok: false, error: "Only the round winner can record a prize choice." };
+    return { ok: false, error: "Only the winner can choose." };
   }
   await db
     .update(strataRounds)
@@ -1377,7 +1503,7 @@ export async function buyPowerUp(
 ) {
   const db = await requireDb();
   const def = POWERUP_MAP[powerupId];
-  if (!def) return { ok: false, error: "Unknown power-up." };
+  if (!def) return { ok: false, error: "Unknown tool." };
   const currentRound = await ensureCurrentRound();
   const now = Date.now();
 
@@ -1388,7 +1514,7 @@ export async function buyPowerUp(
       deviceId,
       powerupId,
     });
-    if (!paymentRes.ok) return { ok: false, error: "Demo payment failed." };
+    if (!paymentRes.ok) return { ok: false, error: "Payment failed." };
   }
 
   return db.transaction(async (tx) => {
@@ -1409,6 +1535,8 @@ export async function buyPowerUp(
         roundId: round.id,
         deviceId,
         nickname: generateFriendlyNickname(),
+        paintTank: INK_TANK_MAX,
+        paintTankUpdatedAt: now,
         pendingToastsJson: "[]",
         lastSeenAt: now,
       });
@@ -1426,7 +1554,7 @@ export async function buyPowerUp(
 
     if (method === "coins") {
       if (coins < def.coinCost) {
-        return { ok: false, error: "Not enough coins yet." };
+        return { ok: false, error: "Not enough coins." };
       }
       coins = Math.max(0, coins - def.coinCost);
     }
@@ -1449,7 +1577,7 @@ export async function buyPowerUp(
       await tx.insert(strataEvents).values({
         roundId: round.id,
         kind: "surge",
-        message: `Crowd Surge by ${player.nickname}`,
+        message: `Surge by ${player.nickname}`,
         actorNickname: player.nickname,
       });
     }
@@ -1501,103 +1629,167 @@ export async function buyPowerUp(
 }
 
 // ============================================================================
-// WORKSHOP: ODD ONE OUT (3 rounds of 8s, rising difficulty, 45s cooldown)
+// EARN: 4 RANDOM QUICK MINI-GAMES (different each time, ~15s, +30 coins)
 // ============================================================================
 
-export interface OddPuzzleRound {
-  roundNum: number;
-  baseHue: number;
-  baseSat: number;
-  baseLight: number;
-  oddIndex: number;
-  oddHueShift: number;
-  oddLightShift: number;
-  shape: "circle" | "squircle" | "diamond" | "hex";
-  oddShapeScale: number;
-  oddRotationDeg: number;
+const COLOUR_CLASH_OPTIONS = [
+  { name: "Red", hex: "#ef4444" },
+  { name: "Blue", hex: "#3b82f6" },
+  { name: "Green", hex: "#22c55e" },
+  { name: "Yellow", hex: "#facc15" },
+] as const;
+
+function pickNextMiniGame(lastType: string | null | undefined): MiniGameType {
+  const pool = MINI_GAME_TYPES.filter((t) => t !== lastType);
+  return pool[Math.floor(Math.random() * pool.length)] ?? "colour_clash";
 }
 
-export async function startOddOneOut(deviceId: string) {
+function buildQuickMathsQuestion(): { prompt: string; answer: number; options: number[] } {
+  const op = Math.floor(Math.random() * 3);
+  let prompt = "";
+  let answer = 0;
+  if (op === 0) {
+    const a = 7 + Math.floor(Math.random() * 24);
+    const b = 6 + Math.floor(Math.random() * 19);
+    answer = a + b;
+    prompt = `${a} + ${b}`;
+  } else if (op === 1) {
+    const a = 18 + Math.floor(Math.random() * 28);
+    const b = 5 + Math.floor(Math.random() * (a - 6));
+    answer = a - b;
+    prompt = `${a} - ${b}`;
+  } else {
+    const a = 3 + Math.floor(Math.random() * 7);
+    const b = 3 + Math.floor(Math.random() * 7);
+    answer = a * b;
+    prompt = `${a} × ${b}`;
+  }
+
+  const opts = new Set<number>([answer]);
+  const deltas = [-6, -4, -3, -2, -1, 1, 2, 3, 4, 5, 6, 8];
+  while (opts.size < 4) {
+    const d = deltas[Math.floor(Math.random() * deltas.length)];
+    const candidate = answer + d;
+    if (candidate > 0 && candidate !== answer) opts.add(candidate);
+  }
+  const shuffled = Array.from(opts).sort(() => Math.random() - 0.5);
+  return { prompt, answer, options: shuffled };
+}
+
+export async function startQuickGame(deviceId: string) {
   const db = await requireDb();
   const round = await ensureCurrentRound();
   const player = await ensurePlayer(round.id, deviceId);
   const now = Date.now();
 
   const elapsed = now - Number(player.lastOddOneOutAt || 0);
-  if (player.lastOddOneOutAt && elapsed < ODD_COOLDOWN_MS) {
+  if (player.lastOddOneOutAt && elapsed < MINI_GAME_COOLDOWN_MS) {
     return {
       ok: false,
-      cooldownRemainingMs: ODD_COOLDOWN_MS - elapsed,
-      error: "Take a short breather before the next Odd One Out.",
+      cooldownRemainingMs: MINI_GAME_COOLDOWN_MS - elapsed,
+      error: "Wait a moment before the next game.",
     };
   }
 
-  const shapes: OddPuzzleRound["shape"][] = ["circle", "squircle", "diamond", "hex"];
-  const puzzles: OddPuzzleRound[] = [];
-  const answers: number[] = [];
+  const gameType = pickNextMiniGame(player.lastGameType);
+  const token = crypto.randomBytes(16).toString("hex");
 
-  for (let r = 1; r <= 3; r++) {
-    const oddIndex = Math.floor(Math.random() * 9);
-    answers.push(oddIndex);
-    const baseHue = Math.floor(Math.random() * 360);
-    const baseSat = 58 + Math.floor(Math.random() * 20);
-    const baseLight = 48 + Math.floor(Math.random() * 12);
-    // Subtlety increases each round
-    const hueDelta = r === 1 ? 26 : r === 2 ? 15 : 9;
-    const lightDelta = r === 1 ? 11 : r === 2 ? 7 : 5;
-    const sign = Math.random() < 0.5 ? 1 : -1;
-    puzzles.push({
-      roundNum: r,
-      baseHue,
-      baseSat,
-      baseLight,
-      oddIndex, // Note: stripped before returning to client!
-      oddHueShift: sign * hueDelta,
-      oddLightShift: sign * lightDelta,
-      shape: shapes[Math.floor(Math.random() * shapes.length)],
-      oddShapeScale: r === 1 ? 0.88 : r === 2 ? 0.92 : 0.95,
-      oddRotationDeg: r === 1 ? 22 : r === 2 ? 14 : 9,
-    });
+  let solutionPayload: unknown;
+  let clientChallenge: Record<string, unknown>;
+
+  if (gameType === "colour_clash") {
+    const answers: number[] = [];
+    const items: { word: string; inkHex: string }[] = [];
+    for (let i = 0; i < 5; i++) {
+      const wordIdx = Math.floor(Math.random() * 4);
+      let inkIdx = Math.floor(Math.random() * 4);
+      if (inkIdx === wordIdx) inkIdx = (inkIdx + 1 + Math.floor(Math.random() * 3)) % 4;
+      answers.push(inkIdx);
+      items.push({
+        word: COLOUR_CLASH_OPTIONS[wordIdx].name,
+        inkHex: COLOUR_CLASH_OPTIONS[inkIdx].hex,
+      });
+    }
+    solutionPayload = { answers };
+    clientChallenge = {
+      title: "Colour Clash",
+      timeLimitSec: 16,
+      options: COLOUR_CLASH_OPTIONS,
+      items,
+    };
+  } else if (gameType === "quick_maths") {
+    const questions = [
+      buildQuickMathsQuestion(),
+      buildQuickMathsQuestion(),
+      buildQuickMathsQuestion(),
+    ];
+    solutionPayload = { answers: questions.map((q) => q.answer) };
+    clientChallenge = {
+      title: "Quick Maths",
+      timeLimitSec: 16,
+      questions: questions.map((q) => ({ prompt: q.prompt, options: q.options })),
+    };
+  } else if (gameType === "pattern") {
+    const sequence: number[] = [];
+    for (let i = 0; i < 4; i++) {
+      let next = Math.floor(Math.random() * 9);
+      if (i > 0 && next === sequence[i - 1]) {
+        next = (next + 1 + Math.floor(Math.random() * 8)) % 9;
+      }
+      sequence.push(next);
+    }
+    solutionPayload = { sequence };
+    clientChallenge = {
+      title: "Pattern",
+      timeLimitSec: 15,
+      gridSize: 9,
+      sequence,
+    };
+  } else {
+    // reaction: 3 sphere flashes
+    const delaysMs = [
+      1400 + Math.floor(Math.random() * 1400),
+      1100 + Math.floor(Math.random() * 1300),
+      1100 + Math.floor(Math.random() * 1300),
+    ];
+    const minTotalWaitMs = delaysMs.reduce((a, b) => a + b, 0);
+    solutionPayload = { delaysMs, minTotalWaitMs };
+    clientChallenge = {
+      title: "Reaction",
+      timeLimitSec: 16,
+      delaysMs,
+      maxReactionMs: 900,
+    };
   }
 
-  const token = crypto.randomBytes(16).toString("hex");
   await db.insert(strataOddAttempts).values({
     token,
     roundId: round.id,
     deviceId,
-    answersJson: JSON.stringify(answers),
+    gameType,
+    answersJson: JSON.stringify(solutionPayload),
     completed: false,
     createdAt: now,
   });
 
-  // Send render descriptors for the 9 tiles per round without revealing which index is odd explicitly as a label
-  const clientRounds = puzzles.map((p) => ({
-    roundNum: p.roundNum,
-    shape: p.shape,
-    tiles: Array.from({ length: 9 }, (_, i) => {
-      const isOdd = i === p.oddIndex;
-      const hue = (p.baseHue + (isOdd ? p.oddHueShift : 0) + 360) % 360;
-      const light = Math.max(25, Math.min(78, p.baseLight + (isOdd ? p.oddLightShift : 0)));
-      return {
-        color: `hsl(${hue}, ${p.baseSat}%, ${light}%)`,
-        scale: isOdd ? p.oddShapeScale : 1,
-        rotationDeg: isOdd ? p.oddRotationDeg : 0,
-      };
-    }),
-  }));
+  await db
+    .update(strataPlayers)
+    .set({ lastGameType: gameType })
+    .where(eq(strataPlayers.id, player.id));
 
   return {
     ok: true,
     attemptToken: token,
-    rounds: clientRounds,
-    currentStreak: player.oddOneOutStreak,
+    gameType,
+    rewardCoins: MINI_GAME_REWARD_COINS,
+    challenge: clientChallenge,
   };
 }
 
-export async function submitOddOneOut(
+export async function submitQuickGame(
   deviceId: string,
   attemptToken: string,
-  picks: (number | null)[]
+  submission: { picks?: (number | null)[]; reactionTimesMs?: number[] }
 ) {
   const db = await requireDb();
   const now = Date.now();
@@ -1610,16 +1802,51 @@ export async function submitOddOneOut(
       .for("update");
 
     if (!attempt || attempt.deviceId !== deviceId) {
-      return { ok: false, error: "Attempt not found." };
+      return { ok: false, error: "Game not found." };
     }
     if (attempt.completed) {
-      return { ok: false, error: "This attempt was already scored." };
+      return { ok: false, error: "Already scored." };
     }
 
-    const answers = parseJsonSafe<number[]>(attempt.answersJson, []);
-    let correctCount = 0;
-    for (let i = 0; i < 3; i++) {
-      if (picks[i] === answers[i]) correctCount++;
+    const solution = parseJsonSafe<Record<string, unknown>>(attempt.answersJson, {});
+    const picks = Array.isArray(submission.picks) ? submission.picks : [];
+    const reactions = Array.isArray(submission.reactionTimesMs) ? submission.reactionTimesMs : [];
+
+    let won = false;
+    let score = 0;
+    let total = 0;
+
+    if (attempt.gameType === "colour_clash") {
+      const answers = Array.isArray(solution.answers) ? (solution.answers as number[]) : [];
+      total = answers.length;
+      for (let i = 0; i < total; i++) {
+        if (picks[i] === answers[i]) score++;
+      }
+      won = total > 0 && score >= Math.max(4, total - 1);
+    } else if (attempt.gameType === "quick_maths") {
+      const answers = Array.isArray(solution.answers) ? (solution.answers as number[]) : [];
+      total = answers.length;
+      for (let i = 0; i < total; i++) {
+        if (picks[i] === answers[i]) score++;
+      }
+      won = total > 0 && score === total;
+    } else if (attempt.gameType === "pattern") {
+      const seq = Array.isArray(solution.sequence) ? (solution.sequence as number[]) : [];
+      total = seq.length;
+      for (let i = 0; i < total; i++) {
+        if (picks[i] === seq[i]) score++;
+      }
+      won = total > 0 && score === total;
+    } else if (attempt.gameType === "reaction") {
+      const delays = Array.isArray(solution.delaysMs) ? (solution.delaysMs as number[]) : [];
+      const minTotalWaitMs = Number(solution.minTotalWaitMs || 3000);
+      total = delays.length;
+      for (let i = 0; i < total; i++) {
+        const rt = Number(reactions[i]);
+        if (Number.isFinite(rt) && rt >= 50 && rt <= 950) score++;
+      }
+      const elapsed = now - Number(attempt.createdAt || 0);
+      won = total > 0 && score === total && elapsed >= Math.max(1000, minTotalWaitMs - 750);
     }
 
     const [player] = await tx
@@ -1630,22 +1857,7 @@ export async function submitOddOneOut(
 
     if (!player) return { ok: false, error: "Player missing." };
 
-    let coinsAwarded = 0;
-    let chiselAwarded = 0;
-    let streakBonus = 0;
-    let nextStreak = 0;
-
-    if (correctCount === 3) {
-      nextStreak = player.oddOneOutStreak + 1;
-      streakBonus = nextStreak > 1 ? Math.min(30, (nextStreak - 1) * 10) : 0;
-      coinsAwarded = 50 + streakBonus;
-      chiselAwarded = CHISEL_CHARGES_PER_BUY;
-    } else if (correctCount === 2) {
-      nextStreak = 0;
-      coinsAwarded = 30;
-    } else {
-      nextStreak = 0;
-    }
+    const coinsAwarded = won ? MINI_GAME_REWARD_COINS : 0;
 
     await tx
       .update(strataOddAttempts)
@@ -1657,38 +1869,31 @@ export async function submitOddOneOut(
       .set({
         coins: player.coins + coinsAwarded,
         coinsEarnedTotal: player.coinsEarnedTotal + coinsAwarded,
-        chiselCharges: player.chiselCharges + chiselAwarded,
-        oddOneOutStreak: nextStreak,
         lastOddOneOutAt: now,
       })
       .where(eq(strataPlayers.id, player.id));
 
     return {
       ok: true,
-      correctCount,
+      won,
+      gameType: attempt.gameType as MiniGameType,
+      score,
+      total,
       coinsAwarded,
-      streakBonus,
-      freeChisel: chiselAwarded > 0,
       newCoins: player.coins + coinsAwarded,
-      newChiselCharges: player.chiselCharges + chiselAwarded,
-      nextStreak,
-      cooldownMs: ODD_COOLDOWN_MS,
+      cooldownMs: MINI_GAME_COOLDOWN_MS,
     };
   });
 }
 
 // ============================================================================
-// WORKSHOP: KIND PROMPT, KIND LINKS & HONOUR SYSTEM
+// EARN: SHAR LINK (+50 COINS EACH)
 // ============================================================================
 
-export async function createKindLink(deviceId: string, promptIndex?: number) {
+export async function createKindLink(deviceId: string) {
   const db = await requireDb();
   const round = await ensureCurrentRound();
   const player = await ensurePlayer(round.id, deviceId);
-  const promptText =
-    typeof promptIndex === "number" && KIND_PROMPTS[promptIndex]
-      ? KIND_PROMPTS[promptIndex]
-      : KIND_PROMPTS[Math.floor(Math.random() * KIND_PROMPTS.length)];
 
   const token = crypto.randomBytes(6).toString("base64url");
   await db.insert(strataKindLinks).values({
@@ -1696,15 +1901,13 @@ export async function createKindLink(deviceId: string, promptIndex?: number) {
     roundId: round.id,
     senderDeviceId: player.deviceId,
     senderNickname: player.nickname,
-    promptText,
+    promptText: "Play Shar",
   });
 
   return {
     ok: true,
     token,
-    promptText,
-    shareMessage:
-      "I am playing Shar at a game jam and thought of you. Open this, it takes 5 seconds:",
+    shareMessage: "Play Shar with me:",
   };
 }
 
@@ -1721,7 +1924,6 @@ export async function getKindLinkInfo(token: string) {
   return {
     token: link.token,
     senderNickname: link.senderNickname,
-    promptText: link.promptText,
   };
 }
 
@@ -1738,7 +1940,7 @@ export async function claimKindLink(token: string, claimerDeviceId: string) {
       .limit(1);
 
     if (linkRows.length === 0) {
-      return { ok: false, error: "This Kind Link could not be found." };
+      return { ok: false, error: "Link not found." };
     }
     const link = linkRows[0];
 
@@ -1746,11 +1948,10 @@ export async function claimKindLink(token: string, claimerDeviceId: string) {
       return {
         ok: false,
         selfOpen: true,
-        error: "Opening your own link does not count. Send it to someone else.",
+        error: "Send this link to a friend.",
       };
     }
 
-    // Check duplicate device claim
     const existingClaim = await tx
       .select()
       .from(strataKindClaims)
@@ -1768,11 +1969,10 @@ export async function claimKindLink(token: string, claimerDeviceId: string) {
         alreadyClaimed: true,
         friendCoins: 0,
         senderCredited: false,
-        message: "You already tapped this link. Welcome back to Shar.",
+        message: "Already claimed.",
       };
     }
 
-    // Check sender hourly cap (5 verified links/hr)
     const senderHourRows = await tx
       .select({ cnt: sql<number>`COUNT(*)` })
       .from(strataKindClaims)
@@ -1791,7 +1991,6 @@ export async function claimKindLink(token: string, claimerDeviceId: string) {
       claimedAt: now,
     });
 
-    // Credit friend +25 starter coins in current active round
     const activeRounds = await tx
       .select()
       .from(strataRounds)
@@ -1816,24 +2015,25 @@ export async function claimKindLink(token: string, claimerDeviceId: string) {
         roundId: activeRoundId,
         deviceId: claimerDeviceId,
         nickname: generateFriendlyNickname(),
-        coins: 25,
-        coinsEarnedTotal: 25,
-        pendingToastsJson: JSON.stringify([`Welcome from ${link.senderNickname}! +25 starter coins`]),
+        coins: SHAR_LINK_REWARD_COINS,
+        coinsEarnedTotal: SHAR_LINK_REWARD_COINS,
+        paintTank: INK_TANK_MAX,
+        paintTankUpdatedAt: now,
+        pendingToastsJson: JSON.stringify([`+${SHAR_LINK_REWARD_COINS} coins`]),
         lastSeenAt: now,
       });
     } else {
       await tx
         .update(strataPlayers)
         .set({
-          coins: friendRows[0].coins + 25,
-          coinsEarnedTotal: friendRows[0].coinsEarnedTotal + 25,
+          coins: friendRows[0].coins + SHAR_LINK_REWARD_COINS,
+          coinsEarnedTotal: friendRows[0].coinsEarnedTotal + SHAR_LINK_REWARD_COINS,
         })
         .where(eq(strataPlayers.id, friendRows[0].id));
     }
 
     let senderCredited = false;
     if (senderClaimsLastHour < KIND_LINK_MAX_PER_HOUR) {
-      // Credit sender +50 coins in active round
       const senderRows = await tx
         .select()
         .from(strataPlayers)
@@ -1847,12 +2047,12 @@ export async function claimKindLink(token: string, claimerDeviceId: string) {
 
       if (senderRows.length > 0) {
         const toasts = parseJsonSafe<string[]>(senderRows[0].pendingToastsJson, []);
-        toasts.push("Someone opened your link. +50 coins");
+        toasts.push(`Shar link opened, +${SHAR_LINK_REWARD_COINS} coins`);
         await tx
           .update(strataPlayers)
           .set({
-            coins: senderRows[0].coins + 50,
-            coinsEarnedTotal: senderRows[0].coinsEarnedTotal + 50,
+            coins: senderRows[0].coins + SHAR_LINK_REWARD_COINS,
+            coinsEarnedTotal: senderRows[0].coinsEarnedTotal + SHAR_LINK_REWARD_COINS,
             pendingToastsJson: JSON.stringify(toasts.slice(-8)),
           })
           .where(eq(strataPlayers.id, senderRows[0].id));
@@ -1863,79 +2063,15 @@ export async function claimKindLink(token: string, claimerDeviceId: string) {
     return {
       ok: true,
       alreadyClaimed: false,
-      friendCoins: 25,
+      friendCoins: SHAR_LINK_REWARD_COINS,
       senderCredited,
-      message: "Thank you. You received 25 starter coins.",
+      message: `+${SHAR_LINK_REWARD_COINS} coins added.`,
     };
   });
 }
 
-export async function claimKindHonour(deviceId: string) {
-  const db = await requireDb();
-  const round = await ensureCurrentRound();
-  const now = Date.now();
-  const oneHourAgo = now - 60 * 60 * 1000;
-
-  return db.transaction(async (tx) => {
-    const recent = await tx
-      .select({ cnt: sql<number>`COUNT(*)` })
-      .from(strataKindHonours)
-      .where(
-        and(
-          eq(strataKindHonours.deviceId, deviceId),
-          gte(strataKindHonours.claimedAt, oneHourAgo)
-        )
-      );
-
-    if (Number(recent[0]?.cnt ?? 0) >= KIND_HONOUR_MAX_PER_HOUR) {
-      return {
-        ok: false,
-        error: "You have already claimed 2 honour prompts this hour. Send a Kind Link or try again later.",
-      };
-    }
-
-    let pRows = await tx
-      .select()
-      .from(strataPlayers)
-      .where(and(eq(strataPlayers.roundId, round.id), eq(strataPlayers.deviceId, deviceId)))
-      .for("update");
-
-    if (pRows.length === 0) {
-      await tx.insert(strataPlayers).values({
-        roundId: round.id,
-        deviceId,
-        nickname: generateFriendlyNickname(),
-        pendingToastsJson: "[]",
-        lastSeenAt: now,
-      });
-      pRows = await tx
-        .select()
-        .from(strataPlayers)
-        .where(and(eq(strataPlayers.roundId, round.id), eq(strataPlayers.deviceId, deviceId)))
-        .for("update");
-    }
-
-    await tx.insert(strataKindHonours).values({
-      roundId: round.id,
-      deviceId,
-      claimedAt: now,
-    });
-
-    const newCoins = pRows[0].coins + 20;
-    await tx
-      .update(strataPlayers)
-      .set({
-        coins: newCoins,
-        coinsEarnedTotal: pRows[0].coinsEarnedTotal + 20,
-      })
-      .where(eq(strataPlayers.id, pRows[0].id));
-
-    return { ok: true, coinsAwarded: 20, newCoins };
-  });
-}
-
 // ============================================================================
-// PAINT TANK REFILL (15 COINS + 1P SPONSOR MATCH)
+// INK TANK REFILL (15 COINS)
 // ============================================================================
 
 export async function refillPaintTank(deviceId: string) {
@@ -1955,7 +2091,7 @@ export async function refillPaintTank(deviceId: string) {
         roundId: currentRound.id,
         deviceId,
         nickname: generateFriendlyNickname(),
-        paintTank: PAINT_TANK_MAX,
+        paintTank: INK_TANK_MAX,
         paintTankUpdatedAt: now,
         pendingToastsJson: "[]",
         lastSeenAt: now,
@@ -1969,7 +2105,7 @@ export async function refillPaintTank(deviceId: string) {
 
     const player = pRows[0];
     if (player.coins < PAINT_REFILL_COIN_COST) {
-      return { ok: false, error: `You need ${PAINT_REFILL_COIN_COST} coins to refill paint.` };
+      return { ok: false, error: `Need ${PAINT_REFILL_COIN_COST} coins.` };
     }
 
     const nextCoins = player.coins - PAINT_REFILL_COIN_COST;
@@ -1977,7 +2113,7 @@ export async function refillPaintTank(deviceId: string) {
       .update(strataPlayers)
       .set({
         coins: nextCoins,
-        paintTank: PAINT_TANK_MAX,
+        paintTank: INK_TANK_MAX,
         paintTankUpdatedAt: now,
         lastSeenAt: now,
       })
@@ -2003,8 +2139,8 @@ export async function refillPaintTank(deviceId: string) {
     return {
       ok: true,
       coins: nextCoins,
-      paintTank: PAINT_TANK_MAX,
-      paintTankMax: PAINT_TANK_MAX,
+      paintTank: INK_TANK_MAX,
+      paintTankMax: INK_TANK_MAX,
       paintNextRefillInMs: 0,
       charityTotalPence: Number(totalCharityRows[0]?.total ?? 0),
     };
@@ -2012,32 +2148,30 @@ export async function refillPaintTank(deviceId: string) {
 }
 
 // ============================================================================
-// SINGLE-TILE IMAGE STAMPS (20 COINS OR 0.49 GBP DEMO, PENDING HOST APPROVAL)
+// INSTANT SINGLE-TILE IMAGE STAMPS (NO APPROVAL, ANY EXPOSED LAYER)
 // ============================================================================
 
 export async function submitStamp(opts: {
   deviceId: string;
   centerCellIndex: number;
-  quantisedCells?: [number, number][];
   previewDataUrl: string;
   method?: "coins" | "demo_paid";
 }) {
   const db = await requireDb();
   const round = await ensureCurrentRound();
-  if (round.status !== "active" || round.currentLayer >= SHELL_LAYERS.length) {
-    return { ok: false, error: "Stamps can only be placed on active outer layers." };
+  if (round.status !== "active") {
+    return { ok: false, error: "Round not active." };
   }
 
-  // Validate data URL format & size (~200 KB binary => ~280 KB base64)
   if (!/^data:image\/(png|jpeg|jpg);base64,/i.test(opts.previewDataUrl)) {
-    return { ok: false, error: "Please upload a PNG or JPEG image." };
+    return { ok: false, error: "Use a PNG or JPEG image." };
   }
   const b64Part = opts.previewDataUrl.split(",")[1] || "";
   const imgBuf = Buffer.from(b64Part, "base64");
   if (imgBuf.length === 0 || imgBuf.length > 200 * 1024) {
-    return { ok: false, error: "Image must be 200 KB or smaller." };
+    return { ok: false, error: "Image must be under 200 KB." };
   }
-  // Verify image dimensions <= 512x512 from PNG IHDR or JPEG SOF header
+
   let imgW = 0;
   let imgH = 0;
   if (
@@ -2068,29 +2202,37 @@ export async function submitStamp(opts: {
     }
   }
   if (imgW > 512 || imgH > 512) {
-    return { ok: false, error: "Image dimensions must be 512 px or smaller." };
+    return { ok: false, error: "Image must be 512 px or smaller." };
   }
 
   const player = await ensurePlayer(round.id, opts.deviceId);
   if (player.isRemoved) {
-    return { ok: false, error: "Your session is not active." };
+    return { ok: false, error: "Session not active." };
   }
 
-  const layer = SHELL_LAYERS[round.currentLayer];
-  const cellHp = base64ToUint8(round.cellHpB64);
   const targetCell = opts.centerCellIndex;
-  if (
-    !Number.isInteger(targetCell) ||
-    targetCell < layer.startIndex ||
-    targetCell >= layer.startIndex + layer.cellCount ||
-    cellHp[targetCell] <= 0
-  ) {
-    return { ok: false, error: "Tap an intact tile on the current layer to place your stamp." };
-  }
-
   const method: "coins" | "demo_paid" = opts.method === "demo_paid" ? "demo_paid" : "coins";
   const now = Date.now();
+
   return db.transaction(async (tx) => {
+    const [lockedRound] = await tx
+      .select()
+      .from(strataRounds)
+      .where(eq(strataRounds.id, round.id))
+      .for("update");
+
+    const cellHp = base64ToUint8(lockedRound.cellHpB64);
+    if (
+      !Number.isInteger(targetCell) ||
+      targetCell < 0 ||
+      targetCell >= TOTAL_SHELL_CELLS ||
+      cellHp[targetCell] <= 0
+    ) {
+      return { ok: false, error: "Tap an intact tile." };
+    }
+
+    const tileLayer = getLayerForCell(targetCell);
+
     const [pRow] = await tx
       .select()
       .from(strataPlayers)
@@ -2098,22 +2240,6 @@ export async function submitStamp(opts: {
       .for("update");
 
     if (!pRow) return { ok: false, error: "Player missing." };
-
-    const existingPending = await tx
-      .select({ id: strataStamps.id })
-      .from(strataStamps)
-      .where(
-        and(
-          eq(strataStamps.roundId, round.id),
-          eq(strataStamps.deviceId, player.deviceId),
-          eq(strataStamps.status, "pending")
-        )
-      )
-      .limit(1);
-
-    if (existingPending.length > 0) {
-      return { ok: false, error: "You already have a stamp waiting for host approval." };
-    }
 
     let paymentRes = null as Awaited<ReturnType<typeof paymentAdapter.charge>> | null;
     if (method === "demo_paid") {
@@ -2123,14 +2249,14 @@ export async function submitStamp(opts: {
         powerupId: "stamp",
       });
       if (!paymentRes.ok) {
-        return { ok: false, error: "Demo payment failed." };
+        return { ok: false, error: "Payment failed." };
       }
     }
 
     let coins = pRow.coins;
     if (method === "coins") {
       if (coins < STAMP_COIN_COST) {
-        return { ok: false, error: `You need ${STAMP_COIN_COST} coins to place a stamp.` };
+        return { ok: false, error: `Need ${STAMP_COIN_COST} coins.` };
       }
       coins -= STAMP_COIN_COST;
       await tx
@@ -2164,15 +2290,36 @@ export async function submitStamp(opts: {
         deviceId: pRow.deviceId,
         nickname: pRow.nickname,
         centerCellIndex: targetCell,
-        layerIndex: round.currentLayer,
+        layerIndex: tileLayer.index,
         quantisedCellsJson: "[]",
         previewDataUrl: opts.previewDataUrl,
         paymentMethod: method,
         coinsSpent: method === "coins" ? STAMP_COIN_COST : 0,
         paidPence: paymentRes ? paymentRes.paidPence : 0,
-        status: "pending",
+        status: "approved",
+        resolvedAt: new Date(),
       })
       .$returningId();
+
+    const nextVersion = lockedRound.version + 1;
+    await tx
+      .update(strataRounds)
+      .set({ version: nextVersion })
+      .where(eq(strataRounds.id, lockedRound.id));
+
+    await tx.insert(strataDeltas).values({
+      roundId: lockedRound.id,
+      version: nextVersion,
+      hpChangesJson: "[]",
+      paintChangesJson: "[]",
+    });
+
+    await tx.insert(strataEvents).values({
+      roundId: lockedRound.id,
+      kind: "paint",
+      message: `${pRow.nickname} stamped ${tileLayer.name}`,
+      actorNickname: pRow.nickname,
+    });
 
     const totalCharityRows = await tx
       .select({ total: sql<number>`COALESCE(SUM(${strataPurchases.charityPence}), 0)` })
@@ -2181,122 +2328,17 @@ export async function submitStamp(opts: {
     return {
       ok: true,
       stampId: ins.id,
-      status: "pending" as const,
+      status: "approved" as const,
+      stamp: {
+        id: ins.id,
+        cellIndex: targetCell,
+        layerIndex: tileLayer.index,
+        nickname: pRow.nickname,
+        imageUrl: `/api/strata/stamps/${ins.id}/image`,
+      },
       coins,
       charityTotalPence: Number(totalCharityRows[0]?.total ?? 0),
     };
-  });
-}
-
-export async function reviewStamp(stampId: number, approve: boolean) {
-  const db = await requireDb();
-
-  return db.transaction(async (tx) => {
-    const [stamp] = await tx
-      .select()
-      .from(strataStamps)
-      .where(eq(strataStamps.id, stampId))
-      .for("update");
-
-    if (!stamp || stamp.status !== "pending") {
-      return { ok: false, error: "Stamp is no longer pending." };
-    }
-
-    const [round] = await tx
-      .select()
-      .from(strataRounds)
-      .where(eq(strataRounds.id, stamp.roundId))
-      .for("update");
-
-    if (!approve) {
-      // Reject, delete original image, and refund coins if paid with coins
-      await tx
-        .update(strataStamps)
-        .set({
-          status: "rejected",
-          previewDataUrl: null,
-          resolvedAt: new Date(),
-        })
-        .where(eq(strataStamps.id, stamp.id));
-
-      if (stamp.paymentMethod === "coins" && stamp.coinsSpent > 0) {
-        const pRows = await tx
-          .select()
-          .from(strataPlayers)
-          .where(
-            and(
-              eq(strataPlayers.roundId, stamp.roundId),
-              eq(strataPlayers.deviceId, stamp.deviceId)
-            )
-          )
-          .for("update");
-        if (pRows.length > 0) {
-          await tx
-            .update(strataPlayers)
-            .set({ coins: pRows[0].coins + stamp.coinsSpent })
-            .where(eq(strataPlayers.id, pRows[0].id));
-        }
-        await queuePlayerToastTx(
-          tx,
-          stamp.roundId,
-          stamp.deviceId,
-          `Not approved. ${stamp.coinsSpent} coins refunded.`
-        );
-        return { ok: true, status: "rejected" as const, refundedCoins: stamp.coinsSpent };
-      }
-
-      await queuePlayerToastTx(tx, stamp.roundId, stamp.deviceId, "Not approved");
-      return { ok: true, status: "rejected" as const, refundedCoins: 0 };
-    }
-
-    // Approve: keep crisp single-tile image on centerCellIndex until that tile breaks
-    const cellHp = base64ToUint8(round.cellHpB64);
-    const tileAlive =
-      stamp.centerCellIndex >= 0 &&
-      stamp.centerCellIndex < TOTAL_SHELL_CELLS &&
-      cellHp[stamp.centerCellIndex] > 0;
-
-    const nextVersion = round.version + 1;
-    await tx
-      .update(strataRounds)
-      .set({
-        version: nextVersion,
-      })
-      .where(eq(strataRounds.id, round.id));
-
-    await tx.insert(strataDeltas).values({
-      roundId: round.id,
-      version: nextVersion,
-      hpChangesJson: "[]",
-      paintChangesJson: "[]",
-    });
-
-    const layerName = SHELL_LAYERS[stamp.layerIndex]?.name ?? "sphere";
-    await tx.insert(strataEvents).values({
-      roundId: round.id,
-      kind: "paint",
-      message: `${stamp.nickname} stamped a tile on ${layerName}`,
-      actorNickname: stamp.nickname,
-    });
-
-    await tx
-      .update(strataStamps)
-      .set({
-        status: "approved",
-        resolvedAt: new Date(),
-      })
-      .where(eq(strataStamps.id, stamp.id));
-
-    await queuePlayerToastTx(
-      tx,
-      stamp.roundId,
-      stamp.deviceId,
-      tileAlive
-        ? "Your stamp is now live on the sphere!"
-        : "Approved, though that tile has already broken."
-    );
-
-    return { ok: true, status: "approved" as const, appliedCells: tileAlive ? 1 : 0 };
   });
 }
 
@@ -2351,9 +2393,7 @@ export async function hostCreateNewRound(opts: {
   await db.insert(strataEvents).values({
     roundId: inserted.id,
     kind: "round_start",
-    message: opts.startInWaiting
-      ? "Sphere prepared. Waiting for host to start."
-      : "New round started. Break it together.",
+    message: opts.startInWaiting ? "Waiting to start." : "New round started.",
     actorNickname: null,
   });
 
@@ -2364,14 +2404,14 @@ export async function hostSetRoundStatus(status: "active" | "paused" | "waiting"
   const db = await requireDb();
   const round = await ensureCurrentRound();
   if (round.status === "completed") {
-    return { ok: false, error: "Round is already completed. Start a new round or reset." };
+    return { ok: false, error: "Round already completed." };
   }
   await db.update(strataRounds).set({ status }).where(eq(strataRounds.id, round.id));
   if (status === "active" && round.status === "waiting") {
     await db.insert(strataEvents).values({
       roundId: round.id,
       kind: "round_start",
-      message: "Round live. Break it together.",
+      message: "Round live.",
       actorNickname: null,
     });
   }
@@ -2419,7 +2459,7 @@ export async function hostForceNextLayer() {
       .for("update");
 
     if (round.status === "completed" || round.currentLayer >= 5) {
-      return { ok: false, error: "Core is already exposed or broken." };
+      return { ok: false, error: "Core already exposed." };
     }
 
     const layer = SHELL_LAYERS[round.currentLayer];
@@ -2428,11 +2468,13 @@ export async function hostForceNextLayer() {
     const owners = parseJsonSafe<Record<string, string>>(round.graffitiOwnersJson, {});
     const hpChanges: [number, number][] = [];
     const paintChanges: [number, number][] = [];
+    const brokenCells: number[] = [];
 
     for (let i = layer.startIndex; i < layer.startIndex + layer.cellCount; i++) {
       if (cellHp[i] > 0) {
         cellHp[i] = 0;
         hpChanges.push([i, 0]);
+        brokenCells.push(i);
       }
       if (graffiti[i] > 0) {
         graffiti[i] = 0;
@@ -2443,6 +2485,19 @@ export async function hostForceNextLayer() {
 
     const nextLayer = computeCurrentLayer(cellHp, round.coreHp);
     const nextVersion = round.version + 1;
+
+    if (brokenCells.length > 0) {
+      await tx
+        .update(strataDrawStrokes)
+        .set({ erased: true, version: nextVersion })
+        .where(
+          and(
+            eq(strataDrawStrokes.roundId, round.id),
+            eq(strataDrawStrokes.erased, false),
+            inArray(strataDrawStrokes.cellIndex, brokenCells)
+          )
+        );
+    }
 
     await tx
       .update(strataRounds)
@@ -2466,7 +2521,7 @@ export async function hostForceNextLayer() {
     await tx.insert(strataEvents).values({
       roundId: round.id,
       kind: "layer_break",
-      message: `Host cleared the ${layer.name} layer`,
+      message: `Host cleared ${layer.name}`,
       actorNickname: "Host",
     });
 
@@ -2537,6 +2592,27 @@ export async function hostWipeGraffiti(targetDeviceId?: string) {
     }
 
     const nextVersion = round.version + 1;
+
+    if (targetDeviceId) {
+      await tx
+        .update(strataDrawStrokes)
+        .set({ erased: true, version: nextVersion })
+        .where(
+          and(
+            eq(strataDrawStrokes.roundId, round.id),
+            eq(strataDrawStrokes.deviceId, targetDeviceId),
+            eq(strataDrawStrokes.erased, false)
+          )
+        );
+    } else {
+      await tx
+        .update(strataDrawStrokes)
+        .set({ erased: true, version: nextVersion })
+        .where(
+          and(eq(strataDrawStrokes.roundId, round.id), eq(strataDrawStrokes.erased, false))
+        );
+    }
+
     await tx
       .update(strataRounds)
       .set({
@@ -2642,12 +2718,6 @@ export async function getHostDashboard() {
     .orderBy(desc(strataPlayers.taps))
     .limit(80);
 
-  const pendingStamps = await db
-    .select()
-    .from(strataStamps)
-    .where(and(eq(strataStamps.roundId, round.id), eq(strataStamps.status, "pending")))
-    .orderBy(strataStamps.id);
-
   const openReports = await db
     .select()
     .from(strataReports)
@@ -2657,7 +2727,6 @@ export async function getHostDashboard() {
   const charityTotalPence = await getCharityTotalPence();
   const roundCharityPence = await getCharityTotalPence(round.id);
 
-  // Health panel metrics (last 10 seconds)
   const tenSecAgo = now - 10_000;
   const playersSeen10s = players.filter(
     (p) => !p.isRemoved && Number(p.lastSeenAt || 0) >= tenSecAgo
@@ -2701,19 +2770,6 @@ export async function getHostDashboard() {
     charityTotalPence,
     roundCharityPence,
     players,
-    pendingStamps: pendingStamps.map((s) => ({
-      id: s.id,
-      deviceId: s.deviceId,
-      nickname: s.nickname,
-      centerCellIndex: s.centerCellIndex,
-      layerIndex: s.layerIndex,
-      previewDataUrl: s.previewDataUrl,
-      paymentMethod: s.paymentMethod,
-      coinsSpent: s.coinsSpent,
-      paidPence: s.paidPence,
-      cellCount: 1,
-      createdAt: s.createdAt,
-    })),
     reports: openReports,
     health: {
       playersSeen10s,
@@ -2840,7 +2896,126 @@ export async function listPublicPlayers() {
     .limit(20);
 }
 
-export async function listSoundSlots() {
+// ============================================================================
+// MULTI-VARIANT SOUND SLOTS & PER-SLOT VOLUME MIXER
+// ============================================================================
+
+export interface SoundVariantRecord {
+  id: number;
+  slotKey: string;
+  audioUrl: string;
+  fileName: string;
+  sizeBytes: number;
+}
+
+export interface SoundSlotPayload {
+  slotKey: string;
+  volume: number;
+  variants: SoundVariantRecord[];
+}
+
+export async function listSoundSlotsPayload(): Promise<Record<string, SoundSlotPayload>> {
   const db = await requireDb();
-  return db.select().from(strataSounds);
+  const [variants, settings] = await Promise.all([
+    db.select().from(strataSoundVariants).orderBy(asc(strataSoundVariants.id)),
+    db.select().from(strataSoundSettings),
+  ]);
+
+  const volMap = new Map<string, number>();
+  for (const s of settings) {
+    volMap.set(normalizeSoundSlotKey(s.slotKey), Math.max(0, Math.min(1.5, Number(s.volume ?? 1))));
+  }
+
+  const slots: Record<string, SoundSlotPayload> = {};
+  for (const def of SOUND_SLOT_DEFS) {
+    slots[def.key] = {
+      slotKey: def.key,
+      volume: volMap.get(def.key) ?? 1,
+      variants: [],
+    };
+  }
+
+  for (const v of variants) {
+    const key = normalizeSoundSlotKey(v.slotKey);
+    if (!slots[key]) {
+      slots[key] = { slotKey: key, volume: volMap.get(key) ?? 1, variants: [] };
+    }
+    slots[key].variants.push({
+      id: v.id,
+      slotKey: key,
+      audioUrl: `/api/strata/sounds/variant/${v.id}/audio`,
+      fileName: v.fileName,
+      sizeBytes: v.sizeBytes,
+    });
+  }
+
+  return slots;
+}
+
+export async function addSoundVariant(opts: {
+  slotKey: string;
+  storageKey: string;
+  publicUrl: string;
+  mimeType: string;
+  fileName: string;
+  sizeBytes: number;
+}) {
+  const db = await requireDb();
+  const normKey = normalizeSoundSlotKey(opts.slotKey);
+  const [ins] = await db
+    .insert(strataSoundVariants)
+    .values({
+      slotKey: normKey,
+      storageKey: opts.storageKey,
+      publicUrl: opts.publicUrl,
+      mimeType: opts.mimeType,
+      fileName: opts.fileName.slice(0, 160),
+      sizeBytes: opts.sizeBytes,
+    })
+    .$returningId();
+
+  return {
+    id: ins.id,
+    slotKey: normKey,
+    audioUrl: `/api/strata/sounds/variant/${ins.id}/audio`,
+    fileName: opts.fileName.slice(0, 160),
+    sizeBytes: opts.sizeBytes,
+  };
+}
+
+export async function deleteSoundVariant(variantId: number) {
+  const db = await requireDb();
+  await db.delete(strataSoundVariants).where(eq(strataSoundVariants.id, variantId));
+  return { ok: true, id: variantId };
+}
+
+export async function deleteSlotSoundVariants(slotKey: string) {
+  const db = await requireDb();
+  const normKey = normalizeSoundSlotKey(slotKey);
+  await db.delete(strataSoundVariants).where(eq(strataSoundVariants.slotKey, normKey));
+  return { ok: true, slotKey: normKey };
+}
+
+export async function getSoundVariantById(variantId: number) {
+  const db = await requireDb();
+  const rows = await db
+    .select()
+    .from(strataSoundVariants)
+    .where(eq(strataSoundVariants.id, variantId))
+    .limit(1);
+  return rows[0] ?? null;
+}
+
+export async function setSoundSlotVolume(slotKey: string, volume: number) {
+  const normKey = normalizeSoundSlotKey(slotKey);
+  if (!SOUND_SLOT_MAP[normKey]) {
+    return { ok: false, error: "Unknown sound slot." };
+  }
+  const clamped = Math.max(0, Math.min(1.5, Math.round(volume * 100) / 100));
+  const db = await requireDb();
+  await db
+    .insert(strataSoundSettings)
+    .values({ slotKey: normKey, volume: clamped })
+    .onDuplicateKeyUpdate({ set: { volume: clamped } });
+  return { ok: true, slotKey: normKey, volume: clamped };
 }
