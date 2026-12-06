@@ -53,7 +53,7 @@ describe("Shar Polish Pass 3 end-to-end verification", () => {
   let hostToken = "";
   let roundId = 0;
 
-  it("1. Health check, Shar routes, area-equalised Goldberg geometry (1,790 tiles), sound slots, and Host PIN auth", async () => {
+  it("1. Health check, Shar routes, classic Goldberg geometry (1,790 tiles), sound slots, and Host PIN auth", async () => {
     const health = await api("/api/health");
     expect(health.ok).toBe(true);
 
@@ -66,7 +66,7 @@ describe("Shar Polish Pass 3 end-to-end verification", () => {
       expect(String(r.title)).not.toContain("—");
     }
 
-    // Verify relaxed Goldberg polyhedron topology & area uniformity across all 5 shell layers
+    // Verify classic Goldberg topology (12 pentagons + hexes) across all 5 shell layers
     expect(TOTAL_SHELL_CELLS).toBe(1790);
     expect(CORE_CELL_INDEX).toBe(1790);
     let totalCells = 0;
@@ -103,8 +103,9 @@ describe("Shar Polish Pass 3 end-to-end verification", () => {
       const hAvg =
         hexagons.reduce((s, c) => s + areaOf(c.vertices, [c.nx, c.ny, c.nz]), 0) / hexagons.length;
       const ratio = pAvg / hAvg;
-      expect(ratio).toBeGreaterThan(0.8);
-      expect(ratio).toBeLessThan(1.2);
+      // Classic Goldberg pentagons are smaller than hexes; only guard against degenerates.
+      expect(ratio).toBeGreaterThan(0.45);
+      expect(ratio).toBeLessThan(1.3);
     }
     expect(totalCells).toBe(TOTAL_SHELL_CELLS);
 
