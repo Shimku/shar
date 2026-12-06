@@ -1,6 +1,11 @@
 import crypto from "crypto";
 import type { Express, NextFunction, Request, Response } from "express";
-import { SOUND_SLOT_MAP, normalizeSoundSlotKey, type PowerUpDef } from "../shared/strata";
+import {
+  SOUND_SLOT_MAP,
+  normalizeSoundSlotKey,
+  parseDemoSize,
+  type PowerUpDef,
+} from "../shared/strata";
 import { storageGetSignedUrl, storagePutPublic } from "./storage";
 import {
   addHostMeme,
@@ -19,14 +24,17 @@ import {
   getKindLinkInfo,
   getSoundVariantById,
   getStampImageBinary,
+  hostBreakLayerPercent,
   hostCreateNewRound,
   hostForceNextLayer,
   hostMarkPrizeDelivered,
   hostStartPrizeDraw,
   hostModeratePlayer,
   hostResetSphere,
+  hostRevealCore,
   hostSetRoundStatus,
   hostSetSimConfig,
+  hostStartSurge,
   hostUpdateCopy,
   hostWipeGraffiti,
   listHostMemes,
@@ -38,6 +46,7 @@ import {
   reportNickname,
   setSoundSlotVolume,
   setWinnerPrizeChoice,
+  claimCheckIn,
   startQuickGame,
   submitQuickGame,
   submitStamp,
@@ -268,6 +277,19 @@ export function registerStrataRoutes(app: Express) {
     })
   );
 
+  app.post(
+    "/api/strata/workshop/check-in",
+    withLatencyTracking(async (req, res) => {
+      const { deviceId } = req.body || {};
+      if (typeof deviceId !== "string" || !deviceId.trim()) {
+        res.status(400).json({ ok: false, error: "Missing deviceId." });
+        return;
+      }
+      const out = await claimCheckIn(deviceId.slice(0, 64));
+      res.status(out.ok ? 200 : 429).json(out);
+    })
+  );
+
   // Earn: Shar Link (+50 each)
   app.post(
     "/api/strata/workshop/kind/create",
@@ -442,8 +464,18 @@ export function registerStrataRoutes(app: Express) {
     "/api/strata/host/new-round",
     requireHost,
     withLatencyTracking(async (req, res) => {
-      const { expectedPlayers, targetMinutes, startInWaiting, prizeText, charityName, useDemoDefault1x } =
-        req.body || {};
+      const {
+        expectedPlayers,
+        targetMinutes,
+        startInWaiting,
+        prizeText,
+        charityName,
+        useDemoDefault1x,
+        demoSize,
+        simEnabled,
+        simPlayerCount,
+        simTapRate,
+      } = req.body || {};
       const out = await hostCreateNewRound({
         expectedPlayers: Number(expectedPlayers) || 30,
         targetMinutes: Number(targetMinutes) || 4,
@@ -451,6 +483,10 @@ export function registerStrataRoutes(app: Express) {
         prizeText: typeof prizeText === "string" ? prizeText : undefined,
         charityName: typeof charityName === "string" ? charityName : undefined,
         useDemoDefault1x: Boolean(useDemoDefault1x),
+        demoSize: typeof demoSize === "string" ? parseDemoSize(demoSize) : undefined,
+        simEnabled: simEnabled !== undefined ? Boolean(simEnabled) : undefined,
+        simPlayerCount: simPlayerCount !== undefined ? Number(simPlayerCount) : undefined,
+        simTapRate: simTapRate !== undefined ? Number(simTapRate) : undefined,
       });
       res.json(out);
     })
@@ -474,13 +510,51 @@ export function registerStrataRoutes(app: Express) {
     "/api/strata/host/sim",
     requireHost,
     withLatencyTracking(async (req, res) => {
-      const { simEnabled, simPlayerCount, simTapRate } = req.body || {};
+      const { simEnabled, simPlayerCount, simTapRate, simSpeed } = req.body || {};
       const out = await hostSetSimConfig({
-        simEnabled: Boolean(simEnabled),
+        simEnabled: simPlayerCount !== undefined ? Number(simPlayerCount) > 0 && simEnabled !== false : Boolean(simEnabled),
         simPlayerCount: simPlayerCount !== undefined ? Number(simPlayerCount) : undefined,
         simTapRate: simTapRate !== undefined ? Number(simTapRate) : undefined,
+        simSpeed: simSpeed !== undefined ? Number(simSpeed) : undefined,
       });
       res.json(out);
+    })
+  );
+
+  app.post(
+    "/api/strata/host/surge",
+    requireHost,
+    withLatencyTracking(async (_req, res) => {
+      const out = await hostStartSurge();
+      res.status(out.ok ? 200 : 400).json(out);
+    })
+  );
+
+  app.post(
+    "/api/strata/host/break-layer",
+    requireHost,
+    withLatencyTracking(async (req, res) => {
+      const percent = Number(req.body?.percent);
+      const out = await hostBreakLayerPercent(Number.isFinite(percent) ? percent : 25);
+      res.status(out.ok ? 200 : 400).json(out);
+    })
+  );
+
+  app.post(
+    "/api/strata/host/reveal-core",
+    requireHost,
+    withLatencyTracking(async (_req, res) => {
+      const out = await hostRevealCore();
+      res.status(out.ok ? 200 : 400).json(out);
+    })
+  );
+
+  app.post(
+    "/api/strata/host/prize-draw",
+    requireHost,
+    withLatencyTracking(async (_req, res) => {
+      const out = await hostStartPrizeDraw();
+      res.status(out.ok ? 200 : 400).json(out);
     })
   );
 
@@ -518,15 +592,6 @@ export function registerStrataRoutes(app: Express) {
     withLatencyTracking(async (_req, res) => {
       const out = await hostMarkPrizeDelivered();
       res.json(out);
-    })
-  );
-
-  app.post(
-    "/api/strata/host/prize-draw",
-    requireHost,
-    withLatencyTracking(async (_req, res) => {
-      const out = await hostStartPrizeDraw();
-      res.status(out.ok ? 200 : 400).json(out);
     })
   );
 

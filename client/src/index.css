@@ -32,25 +32,25 @@
 :root,
 .dark {
   --radius: 0.75rem;
-  --background: #06070b;
-  --foreground: #f1f5f9;
-  --card: #0d1018;
-  --card-foreground: #f1f5f9;
-  --popover: #0d1018;
-  --popover-foreground: #f1f5f9;
-  --primary: #f59e0b;
-  --primary-foreground: #090a0f;
-  --secondary: #151926;
-  --secondary-foreground: #e2e8f0;
-  --muted: #141824;
-  --muted-foreground: #94a3b8;
-  --accent: #1c2233;
-  --accent-foreground: #f8fafc;
-  --destructive: #ef4444;
-  --destructive-foreground: #fef2f2;
-  --border: rgba(255, 255, 255, 0.09);
-  --input: rgba(255, 255, 255, 0.12);
-  --ring: #f59e0b;
+  --background: #000000;
+  --foreground: #ffffff;
+  --card: #000000;
+  --card-foreground: #ffffff;
+  --popover: #000000;
+  --popover-foreground: #ffffff;
+  --primary: #d71921;
+  --primary-foreground: #ffffff;
+  --secondary: #111111;
+  --secondary-foreground: #ffffff;
+  --muted: #111111;
+  --muted-foreground: #a3a3a3;
+  --accent: #d71921;
+  --accent-foreground: #ffffff;
+  --destructive: #d71921;
+  --destructive-foreground: #ffffff;
+  --border: #ffffff;
+  --input: #ffffff;
+  --ring: #d71921;
 }
 
 @layer base {
@@ -59,9 +59,9 @@
   }
   html,
   body {
-    background-color: #06070b;
-    color: #f1f5f9;
-    font-family: "Plus Jakarta Sans", "Inter", -apple-system, BlinkMacSystemFont, sans-serif;
+    background-color: #000000;
+    color: #ffffff;
+    font-family: "Space Grotesk", sans-serif;
     overscroll-behavior: none;
   }
   button:not(:disabled),
@@ -71,11 +71,46 @@
   }
 }
 
+.font-doto {
+  font-family: "Doto", "Space Grotesk", sans-serif;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.font-grotesk {
+  font-family: "Space Grotesk", sans-serif;
+}
+
+.shar-accent {
+  color: #d71921;
+}
+
+.shar-bg-accent {
+  background-color: #d71921;
+}
+
 .strata-glass {
-  background: rgba(11, 14, 22, 0.76);
-  backdrop-filter: blur(18px);
-  -webkit-backdrop-filter: blur(18px);
-  border: 1px solid rgba(255, 255, 255, 0.09);
+  background: #000000;
+  border: 1px solid #ffffff;
+}
+
+.shar-pill {
+  border: 1px solid #ffffff;
+  border-radius: 9999px;
+  background: #000000;
+  color: #ffffff;
+}
+
+.shar-pill-on {
+  border: 1px solid #ffffff;
+  border-radius: 9999px;
+  background: #ffffff;
+  color: #000000;
+}
+
+.shar-panel {
+  background: #000000;
+  border: 1px solid #ffffff;
 }
 
 .tap-target {
@@ -103,28 +138,44 @@
 }
 
 .animate-core-flood {
-  animation: coreFlood 4s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  animation: coreFlood 4s linear forwards;
 }
 
-@keyframes gentlePulse {
+@keyframes surgeEdge {
   0%,
   100% {
-    opacity: 0.65;
-    transform: scale(1);
+    opacity: 0.2;
   }
   50% {
     opacity: 1;
-    transform: scale(1.03);
   }
 }
 
-.animate-gentle-pulse {
-  animation: gentlePulse 2.6s ease-in-out infinite;
+.shar-surge-edge {
+  pointer-events: none;
+  position: absolute;
+  inset: 0;
+  border: 2px solid #d71921;
+  animation: surgeEdge 1.2s ease-in-out infinite;
+  z-index: 8;
 }
 
-.font-doto {
-  font-family: "Doto", "Plus Jakarta Sans", sans-serif;
-  font-weight: 700;
+.shar-ink {
+  height: 3px;
+  width: 100%;
+  background: #1a1a1a;
+  border: 1px solid #ffffff;
+  overflow: hidden;
+}
+
+.shar-ink-fill {
+  height: 100%;
+  background: #ffffff;
+  transition: width 180ms linear;
+}
+
+.shar-ink-fill-empty {
+  background: #d71921;
 }
 
 @keyframes gemFly {

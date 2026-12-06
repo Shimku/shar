@@ -6,6 +6,7 @@ import {
   strataDrawStrokes,
   strataEvents,
   strataKindClaims,
+  strataKindHonours,
   strataKindLinks,
   strataMemes,
   strataMetrics,
@@ -21,6 +22,8 @@ import {
   type StrataRound,
 } from "../drizzle/schema";
 import {
+  CHECK_IN_COOLDOWN_MS,
+  CHECK_IN_REWARD_COINS,
   CHISEL_CHARGES_PER_BUY,
   COIN_SPONSOR_MATCH_PENCE,
   COMBO_MILESTONES,
@@ -51,18 +54,31 @@ import {
   publicSecretsFrom,
   STAMP_COIN_COST,
   SURGE_DURATION_MS,
+  SURGE_NEIGHBOUR_COUNT,
+  SWEEP_DURATION_MS,
   TAPS_PER_COIN,
   TOTAL_SHELL_CELLS,
+  HUMAN_BOT_TAP_RATE,
   base64ToUint8,
   computeAutoBalance,
   computeCurrentLayer,
   computeDemoDefaultBalance,
   computeRefilledPaintTank,
   computeStrokeInkCost,
+  countTilesLeft,
+  createDemoSizedCellHp,
   createEmptyGraffiti,
   createInitialCellHp,
+  DEMO_SIZE_PRESETS,
   generateClaimCode,
   generateFriendlyNickname,
+  parseDemoSize,
+  parseSimSpeed,
+  playerColourFromId,
+  simSpeedFromTapRate,
+  tapRateFromSpeed,
+  type DemoSize,
+  type RecentTapEvent,
   getGoldbergCell,
   getLayerForCell,
   getNearestCellsInLayer,
@@ -201,6 +217,20 @@ function selectPrizeWinnerFromRows(
   rows: { deviceId: string; nickname: string; gems: number; taps: number; isSim: boolean }[]
 ) {
   return pickWeightedWinner(rows);
+}
+
+function mergeRecentTaps(
+  raw: string | null | undefined,
+  additions: RecentTapEvent[],
+  now: number
+): string {
+  const prev = parseJsonSafe<RecentTapEvent[]>(raw, []);
+  const kept = prev.filter((t) => now - Number(t.ts) < 2500);
+  return JSON.stringify([...kept, ...additions].slice(-24));
+}
+
+function botNickname(_index: number): string {
+  return generateFriendlyNickname().slice(0, 16);
 }
 
 export async function recordMetricLatency(latencyMs: number): Promise<void> {
@@ -446,11 +476,14 @@ export async function maybeTickSimulatedCrowd(roundId: number): Promise<void> {
       .for("update");
 
     if (!round || !round.simEnabled || round.status !== "active") return;
+    const simCount = Math.max(0, Math.min(30, round.simPlayerCount));
+    if (simCount < 1) return;
+    const speed = simSpeedFromTapRate(Number(round.simTapRate || HUMAN_BOT_TAP_RATE));
+    const minTickMs = Math.max(280, Math.round(700 / speed));
     const elapsedMs = now - Number(round.simLastTickAt || 0);
-    if (elapsedMs < 850) return;
+    if (elapsedMs < minTickMs) return;
 
-    const simCount = Math.max(1, Math.min(60, round.simPlayerCount));
-    const tapRate = Math.max(0.2, Math.min(8, Number(round.simTapRate || 2)));
+    const tapRate = Math.max(0.2, Math.min(8, Number(round.simTapRate || HUMAN_BOT_TAP_RATE)));
     const elapsedSec = Math.min(2.0, elapsedMs / 1000);
     const totalSimTaps = Math.max(1, Math.min(180, Math.round(simCount * tapRate * elapsedSec)));
 
@@ -473,43 +506,24 @@ export async function maybeTickSimulatedCrowd(roundId: number): Promise<void> {
     let prizeDrawStartedAt = Number(round.prizeDrawStartedAt || 0);
     const secrets = parseSecrets(round.secretsJson);
     const secretByCell = new Map(secrets.map((s) => [s.cellIndex, s]));
-    let simGems = 0;
 
-    const activeSimIdx = Math.floor(Math.random() * simCount) + 1;
-    const simDeviceId = `sim_bot_${activeSimIdx}`;
-    const simName = `Sim ${["Otter", "Finch", "Badger", "Heron", "Fox", "Wren", "Seal", "Owl", "Hare", "Lynx"][(activeSimIdx - 1) % 10]} ${activeSimIdx}`.slice(0, 16);
-
-    const existingSim = await tx
-      .select()
-      .from(strataPlayers)
-      .where(and(eq(strataPlayers.roundId, round.id), eq(strataPlayers.deviceId, simDeviceId)))
-      .limit(1);
-
-    let simPlayerId: number;
-    if (existingSim.length === 0) {
-      const [ins] = await tx
-        .insert(strataPlayers)
-        .values({
-          roundId: round.id,
-          deviceId: simDeviceId,
-          nickname: simName,
-          pendingToastsJson: "[]",
-          paintTank: INK_TANK_MAX,
-          paintTankUpdatedAt: now,
-          isSim: true,
-          lastSeenAt: now,
-        })
-        .$returningId();
-      simPlayerId = ins.id;
-    } else {
-      simPlayerId = existingSim[0].id;
-    }
-
+    const recentTapAdds: RecentTapEvent[] = [];
+    const botTapCounts = new Map<string, { id?: number; name: string; taps: number; gems: number }>();
     let appliedTaps = 0;
 
     for (let t = 0; t < totalSimTaps; t++) {
       if (status !== "active") break;
       appliedTaps++;
+      const botIdx = (t % simCount) + 1;
+      const simDeviceId = `sim_bot_${botIdx}`;
+      const existingMeta = botTapCounts.get(simDeviceId);
+      const simName = existingMeta?.name ?? botNickname(botIdx);
+      botTapCounts.set(simDeviceId, {
+        id: existingMeta?.id,
+        name: simName,
+        taps: (existingMeta?.taps ?? 0) + 1,
+        gems: existingMeta?.gems ?? 0,
+      });
 
       if (currentLayer < SHELL_LAYERS.length) {
         const layer = SHELL_LAYERS[currentLayer];
@@ -530,30 +544,44 @@ export async function maybeTickSimulatedCrowd(roundId: number): Promise<void> {
             surgeActive,
             now
           );
-          if (hit.gem) simGems += 1;
+          if (hit.gem) {
+            const meta = botTapCounts.get(simDeviceId);
+            if (meta) meta.gems += 1;
+          }
           if (hit.skipHp) continue;
         }
-        const nextHp = surgeActive ? 0 : Math.max(0, cellHp[target] - 1);
-        cellHp[target] = nextHp;
-        hpChangesMap.set(target, nextHp);
-
-        if (nextHp === 0) {
-          brokenCells.push(target);
-          if (graffiti[target] !== 0) {
-            graffiti[target] = 0;
-            delete graffitiOwners[String(target)];
-            paintChangesMap.set(target, 0);
+        const simTargets = surgeActive ? selectSurgeTargets(target, cellHp) : [target];
+        recentTapAdds.push({
+          cellIndex: target,
+          deviceId: simDeviceId,
+          nickname: simName,
+          colour: playerColourFromId(simDeviceId),
+          ts: now,
+          isSim: true,
+        });
+        for (const cIdx of simTargets) {
+          if (cellHp[cIdx] <= 0) continue;
+          const nextHp = surgeActive ? 0 : Math.max(0, cellHp[cIdx] - 1);
+          cellHp[cIdx] = nextHp;
+          hpChangesMap.set(cIdx, nextHp);
+          if (nextHp === 0) {
+            brokenCells.push(cIdx);
+            if (graffiti[cIdx] !== 0) {
+              graffiti[cIdx] = 0;
+              delete graffitiOwners[String(cIdx)];
+              paintChangesMap.set(cIdx, 0);
+            }
           }
-          if (alive.length === 1) {
-            layersBrokenCount++;
-            currentLayer = computeCurrentLayer(cellHp, coreHp);
-            await tx.insert(strataEvents).values({
-              roundId: round.id,
-              kind: "layer_break",
-              message: `${simName} broke ${layer.name}`,
-              actorNickname: simName,
-            });
-          }
+        }
+        if (!alive.some((i) => cellHp[i] > 0)) {
+          layersBrokenCount++;
+          currentLayer = computeCurrentLayer(cellHp, coreHp);
+          await tx.insert(strataEvents).values({
+            roundId: round.id,
+            kind: "layer_break",
+            message: `${simName} broke ${layer.name}`,
+            actorNickname: simName,
+          });
         }
       } else if (currentLayer === 5 && coreHp > 0) {
         coreHp = Math.max(0, coreHp - (surgeActive ? 3 : 1));
@@ -631,6 +659,7 @@ export async function maybeTickSimulatedCrowd(roundId: number): Promise<void> {
         totalTaps: round.totalTaps + appliedTaps,
         secretsJson: JSON.stringify(secrets),
         prizeDrawStartedAt,
+        recentTapsJson: mergeRecentTaps(round.recentTapsJson, recentTapAdds, now),
       })
       .where(eq(strataRounds.id, round.id));
 
@@ -641,33 +670,30 @@ export async function maybeTickSimulatedCrowd(roundId: number): Promise<void> {
       paintChangesJson: JSON.stringify(Array.from(paintChangesMap.entries())),
     });
 
-    await tx
-      .update(strataPlayers)
-      .set({
-        taps: sql`${strataPlayers.taps} + ${appliedTaps}`,
-        gems: sql`${strataPlayers.gems} + ${simGems}`,
-        lastSeenAt: now,
-      })
-      .where(eq(strataPlayers.id, simPlayerId));
-
-    if (nextVersion % 4 === 0) {
-      for (let s = 1; s <= Math.min(simCount, 25); s++) {
-        const sid = `sim_bot_${s}`;
-        const sname = `Sim ${["Otter", "Finch", "Badger", "Heron", "Fox", "Wren", "Seal", "Owl", "Hare", "Lynx"][(s - 1) % 10]} ${s}`.slice(0, 16);
-        await tx
-          .insert(strataPlayers)
-          .values({
-            roundId: round.id,
-            deviceId: sid,
-            nickname: sname,
-            pendingToastsJson: "[]",
-            paintTank: INK_TANK_MAX,
-            paintTankUpdatedAt: now,
-            isSim: true,
+    for (const [sid, meta] of botTapCounts) {
+      await tx
+        .insert(strataPlayers)
+        .values({
+          roundId: round.id,
+          deviceId: sid,
+          nickname: meta.name,
+          taps: meta.taps,
+          gems: meta.gems,
+          pendingToastsJson: "[]",
+          paintTank: INK_TANK_MAX,
+          paintTankUpdatedAt: now,
+          isSim: true,
+          lastSeenAt: now,
+          lastTapAt: now,
+        })
+        .onDuplicateKeyUpdate({
+          set: {
+            taps: sql`${strataPlayers.taps} + ${meta.taps}`,
+            gems: sql`${strataPlayers.gems} + ${meta.gems}`,
             lastSeenAt: now,
-          })
-          .onDuplicateKeyUpdate({ set: { lastSeenAt: now } });
-      }
+            lastTapAt: now,
+          },
+        });
     }
   });
 }
@@ -912,6 +938,11 @@ export async function getGameState(opts: {
       simEnabled: round.simEnabled,
       totalTaps: round.totalTaps,
       prizeDrawStartedAt: Number(round.prizeDrawStartedAt || 0),
+      demoSize: parseDemoSize(round.demoSize),
+      prizeDraw:
+        Number(round.prizeDrawStartedAt || 0) > 0
+          ? { startedAt: Number(round.prizeDrawStartedAt), active: true }
+          : null,
       winner:
         round.winnerNickname
           ? {
@@ -932,6 +963,9 @@ export async function getGameState(opts: {
     activeStamps,
     charityTotalPence,
     player: playerData,
+    recentTaps: parseJsonSafe<RecentTapEvent[]>(round.recentTapsJson, []).filter(
+      (t) => now - Number(t.ts) < 2500
+    ),
   };
 
   if (!opts.isScreen) {
@@ -1021,6 +1055,26 @@ export interface ProcessBatchInput {
   taps?: BatchTapInput[];
   drawStrokes?: BatchDrawStrokeInput[];
   eraseOps?: BatchEraseOpInput[];
+}
+
+function selectSurgeTargets(cellIndex: number, cellHp: Uint8Array): number[] {
+  const wanted = 1 + SURGE_NEIGHBOUR_COUNT;
+  const chosen: number[] = [];
+  if (cellHp[cellIndex] > 0) chosen.push(cellIndex);
+  const cell = getGoldbergCell(cellIndex);
+  if (cell) {
+    for (const nIdx of cell.neighbours) {
+      if (chosen.length >= wanted) break;
+      if (cellHp[nIdx] > 0 && !chosen.includes(nIdx)) chosen.push(nIdx);
+    }
+  }
+  if (chosen.length < wanted) {
+    for (const c of getNearestCellsInLayer(cellIndex, 8)) {
+      if (chosen.length >= wanted) break;
+      if (cellHp[c] > 0 && !chosen.includes(c)) chosen.push(c);
+    }
+  }
+  return chosen;
 }
 
 function selectShockwaveTargets(cellIndex: number, cellHp: Uint8Array): number[] {
@@ -1139,6 +1193,7 @@ export async function processBatch(input: ProcessBatchInput) {
     const secretByCell = new Map(secrets.map((s) => [s.cellIndex, s]));
     let lastSecretReveal = parseLastReveal(round.lastSecretRevealJson);
     let prizeDrawStartedAt = Number(round.prizeDrawStartedAt || 0);
+    let pSweepEndsAt = Number(player.lastBrushAt || 0);
     const refilledTank = computeRefilledPaintTank(
       player.paintTank,
       Number(player.paintTankUpdatedAt || 0),
@@ -1158,6 +1213,7 @@ export async function processBatch(input: ProcessBatchInput) {
     let stateMutated = false;
 
     const taps = Array.isArray(input.taps) ? input.taps.slice(0, 24) : [];
+    const recentTapAdds: RecentTapEvent[] = [];
 
     for (let i = 0; i < taps.length; i++) {
       if (status !== "active") break;
@@ -1171,7 +1227,9 @@ export async function processBatch(input: ProcessBatchInput) {
         pRateStart = tapTs;
         pRateCount = 0;
       }
-      if (pRateCount >= MAX_TAPS_PER_SECOND) {
+      const sweepLive = pSweepEndsAt > now;
+      const rateCap = sweepLive || tap.useChisel === true ? 40 : MAX_TAPS_PER_SECOND;
+      if (pRateCount >= rateCap) {
         continue;
       }
       pRateCount++;
@@ -1208,7 +1266,7 @@ export async function processBatch(input: ProcessBatchInput) {
 
         if (inLayer && cellHp[idx] > 0) {
           let targetCells = [idx];
-          let instantBreak = surgeActive;
+          let instantBreak = false;
 
           // Targeted power-ups ONLY fire when explicitly armed by the player
           if (pShockwave > 0 && tap.useShockwave === true) {
@@ -1216,8 +1274,14 @@ export async function processBatch(input: ProcessBatchInput) {
             targetCells = selectShockwaveTargets(idx, cellHp);
             shockwaveCells.push(...targetCells);
             instantBreak = true;
-          } else if (pChisel > 0 && tap.useChisel === true) {
-            pChisel -= 1;
+          } else if (tap.useChisel === true && (pSweepEndsAt > now || pChisel > 0)) {
+            if (pSweepEndsAt <= now && pChisel > 0) {
+              pChisel -= 1;
+              pSweepEndsAt = now + SWEEP_DURATION_MS;
+            }
+            instantBreak = true;
+          } else if (surgeActive) {
+            targetCells = selectSurgeTargets(idx, cellHp);
             instantBreak = true;
           }
 
@@ -1260,6 +1324,14 @@ export async function processBatch(input: ProcessBatchInput) {
             cellHp[cIdx] = nextHp;
             hpChangesMap.set(cIdx, nextHp);
             stateMutated = true;
+            recentTapAdds.push({
+              cellIndex: cIdx,
+              deviceId: player.deviceId,
+              nickname: player.nickname,
+              colour: playerColourFromId(player.deviceId),
+              ts: tapTs,
+              isSim: false,
+            });
 
             if (nextHp === 0) {
               brokenCells.push(cIdx);
@@ -1296,8 +1368,11 @@ export async function processBatch(input: ProcessBatchInput) {
         if (pShockwave > 0 && tap.useShockwave === true) {
           pShockwave -= 1;
           coreStep = 15;
-        } else if (pChisel > 0 && tap.useChisel === true) {
-          pChisel -= 1;
+        } else if (tap.useChisel === true && (pSweepEndsAt > now || pChisel > 0)) {
+          if (pSweepEndsAt <= now && pChisel > 0) {
+            pChisel -= 1;
+            pSweepEndsAt = now + SWEEP_DURATION_MS;
+          }
           coreStep = 10;
         }
         coreHp = Math.max(0, coreHp - coreStep);
@@ -1483,6 +1558,7 @@ export async function processBatch(input: ProcessBatchInput) {
         );
     }
 
+    const mergedRecentTaps = mergeRecentTaps(round.recentTapsJson, recentTapAdds, now);
     let nextVersion = round.version;
     if (stateMutated) {
       nextVersion = nextVersionCandidate;
@@ -1505,6 +1581,7 @@ export async function processBatch(input: ProcessBatchInput) {
           secretsJson: JSON.stringify(secrets),
           prizeDrawStartedAt,
           lastSecretRevealJson: lastSecretReveal ? JSON.stringify(lastSecretReveal) : null,
+          recentTapsJson: mergedRecentTaps,
         })
         .where(eq(strataRounds.id, round.id));
 
@@ -1544,6 +1621,7 @@ export async function processBatch(input: ProcessBatchInput) {
         chiselCharges: pChisel,
         shockwaveCharges: pShockwave,
         gems: pGems,
+        lastBrushAt: pSweepEndsAt,
         paintTank: pPaintTank,
         paintTankUpdatedAt: pPaintTankUpdatedAt,
         pendingToastsJson: "[]",
@@ -1569,6 +1647,7 @@ export async function processBatch(input: ProcessBatchInput) {
       secretsJson: JSON.stringify(secrets),
       prizeDrawStartedAt,
       lastSecretRevealJson: lastSecretReveal ? JSON.stringify(lastSecretReveal) : null,
+      recentTapsJson: mergedRecentTaps,
     };
 
     const updatedPlayer: StrataPlayer = {
@@ -1583,6 +1662,7 @@ export async function processBatch(input: ProcessBatchInput) {
       chiselCharges: pChisel,
       shockwaveCharges: pShockwave,
       gems: pGems,
+      lastBrushAt: pSweepEndsAt,
       paintTank: pPaintTank,
       paintTankUpdatedAt: pPaintTankUpdatedAt,
     };
@@ -1633,6 +1713,11 @@ export async function processBatch(input: ProcessBatchInput) {
       surgeByNickname: surgeRemainingMs > 0 ? result.round.surgeByNickname : null,
       simEnabled: result.round.simEnabled,
       totalTaps: result.round.totalTaps,
+      demoSize: parseDemoSize(result.round.demoSize),
+      prizeDraw:
+        Number(result.round.prizeDrawStartedAt || 0) > 0
+          ? { startedAt: Number(result.round.prizeDrawStartedAt), active: true }
+          : null,
       winner:
         result.round.winnerNickname
           ? {
@@ -1670,6 +1755,7 @@ export async function processBatch(input: ProcessBatchInput) {
     },
     shockwaveCells: result.shockwaveCells,
     brokenLayers: result.brokenLayers,
+    recentTaps: parseJsonSafe<RecentTapEvent[]>(result.round.recentTapsJson, []),
   };
 }
 
@@ -2119,6 +2205,58 @@ export async function submitQuickGame(
       coinsAwarded,
       newCoins: player.coins + coinsAwarded,
       cooldownMs: MINI_GAME_COOLDOWN_MS,
+    };
+  });
+}
+
+export async function claimCheckIn(deviceId: string) {
+  const db = await requireDb();
+  const round = await ensureCurrentRound();
+  const player = await ensurePlayer(round.id, deviceId);
+  const now = Date.now();
+
+  return db.transaction(async (tx) => {
+    const recent = await tx
+      .select()
+      .from(strataKindHonours)
+      .where(
+        and(
+          eq(strataKindHonours.deviceId, deviceId),
+          gt(strataKindHonours.claimedAt, now - CHECK_IN_COOLDOWN_MS)
+        )
+      )
+      .limit(1);
+
+    if (recent.length > 0) {
+      const remaining = CHECK_IN_COOLDOWN_MS - (now - Number(recent[0].claimedAt));
+      return {
+        ok: false,
+        error: "Wait a moment.",
+        cooldownRemainingMs: Math.max(0, remaining),
+      };
+    }
+
+    await tx.insert(strataKindHonours).values({
+      roundId: round.id,
+      deviceId,
+      claimedAt: now,
+    });
+
+    const nextCoins = player.coins + CHECK_IN_REWARD_COINS;
+    await tx
+      .update(strataPlayers)
+      .set({
+        coins: nextCoins,
+        coinsEarnedTotal: player.coinsEarnedTotal + CHECK_IN_REWARD_COINS,
+        lastSeenAt: now,
+      })
+      .where(eq(strataPlayers.id, player.id));
+
+    return {
+      ok: true,
+      coinsAwarded: CHECK_IN_REWARD_COINS,
+      coins: nextCoins,
+      cooldownMs: CHECK_IN_COOLDOWN_MS,
     };
   });
 }
@@ -2590,19 +2728,36 @@ export async function hostCreateNewRound(opts: {
   prizeText?: string;
   charityName?: string;
   useDemoDefault1x?: boolean;
+  demoSize?: DemoSize;
+  simEnabled?: boolean;
+  simPlayerCount?: number;
+  simTapRate?: number;
 }) {
   const db = await requireDb();
   const prev = await ensureCurrentRound();
+  const demoSize = parseDemoSize(opts.demoSize ?? prev.demoSize);
 
   const bal = opts.useDemoDefault1x
     ? computeDemoDefaultBalance()
     : computeAutoBalance(opts.expectedPlayers, opts.targetMinutes);
 
-  const cellHp = createInitialCellHp(bal.layerMaxHp);
+  const preset = DEMO_SIZE_PRESETS[demoSize];
+  const cellHp = createDemoSizedCellHp(demoSize, bal.layerMaxHp);
   const graffiti = createEmptyGraffiti();
   const memeUrls = await listMemePoolUrls(db);
   const secrets = pickSecretTiles(memeUrls);
   const prizeText = (opts.prizeText ?? prev.prizeText ?? DEFAULT_PRIZE_TEXT).slice(0, 240);
+  const coreMaxHp = demoSize === "full" ? bal.coreMaxHp : preset.coreMaxHp;
+  const simPlayerCount =
+    opts.simPlayerCount !== undefined
+      ? Math.max(0, Math.min(30, Math.round(opts.simPlayerCount)))
+      : Math.max(0, Math.min(30, prev.simPlayerCount));
+  const simTapRate =
+    opts.simTapRate !== undefined
+      ? Math.max(0.2, Math.min(8, Number(opts.simTapRate)))
+      : prev.simTapRate;
+  const simEnabled =
+    opts.simEnabled !== undefined ? Boolean(opts.simEnabled) && simPlayerCount > 0 : prev.simEnabled && simPlayerCount > 0;
 
   await db
     .update(strataRounds)
@@ -2621,14 +2776,19 @@ export async function hostCreateNewRound(opts: {
       version: 1,
       cellHpB64: uint8ToBase64(cellHp),
       layerMaxHpJson: JSON.stringify(bal.layerMaxHp),
-      coreHp: bal.coreMaxHp,
-      coreMaxHp: bal.coreMaxHp,
+      coreHp: coreMaxHp,
+      coreMaxHp: coreMaxHp,
       graffitiB64: uint8ToBase64(graffiti),
       graffitiOwnersJson: "{}",
       prizeText,
       charityName: (opts.charityName ?? prev.charityName).slice(0, 160),
       secretsJson: JSON.stringify(secrets),
+      demoSize,
+      simEnabled,
+      simPlayerCount,
+      simTapRate,
       prizeDrawStartedAt: 0,
+      recentTapsJson: "[]",
     })
     .$returningId();
 
@@ -2639,7 +2799,7 @@ export async function hostCreateNewRound(opts: {
     actorNickname: null,
   });
 
-  return { ok: true, roundId: inserted.id, balance: bal };
+  return { ok: true, roundId: inserted.id, balance: bal, demoSize };
 }
 
 export async function hostSetRoundStatus(status: "active" | "paused" | "waiting") {
@@ -2664,29 +2824,34 @@ export async function hostSetSimConfig(opts: {
   simEnabled: boolean;
   simPlayerCount?: number;
   simTapRate?: number;
+  simSpeed?: number;
 }) {
   const db = await requireDb();
   const round = await ensureCurrentRound();
   const simPlayerCount =
     opts.simPlayerCount !== undefined
-      ? Math.max(1, Math.min(60, Math.round(opts.simPlayerCount)))
-      : round.simPlayerCount;
-  const simTapRate =
-    opts.simTapRate !== undefined
-      ? Math.max(0.2, Math.min(8, Number(opts.simTapRate)))
-      : round.simTapRate;
+      ? Math.max(0, Math.min(30, Math.round(opts.simPlayerCount)))
+      : Math.max(0, Math.min(30, round.simPlayerCount));
+  const speed =
+    opts.simSpeed !== undefined
+      ? parseSimSpeed(opts.simSpeed)
+      : opts.simTapRate !== undefined
+      ? parseSimSpeed(opts.simTapRate)
+      : simSpeedFromTapRate(Number(round.simTapRate || HUMAN_BOT_TAP_RATE));
+  const simTapRate = tapRateFromSpeed(speed);
+  const simEnabled = simPlayerCount > 0 && opts.simEnabled;
 
   await db
     .update(strataRounds)
     .set({
-      simEnabled: opts.simEnabled,
+      simEnabled,
       simPlayerCount,
       simTapRate,
       simLastTickAt: 0,
     })
     .where(eq(strataRounds.id, round.id));
 
-  return { ok: true, simEnabled: opts.simEnabled, simPlayerCount, simTapRate };
+  return { ok: true, simEnabled, simPlayerCount, simTapRate, simSpeed: speed };
 }
 
 export async function hostForceNextLayer() {
@@ -2771,6 +2936,256 @@ export async function hostForceNextLayer() {
   });
 }
 
+export async function hostStartSurge() {
+  const db = await requireDb();
+  const round = await ensureCurrentRound();
+  if (round.status === "completed") {
+    return { ok: false, error: "Round already completed." };
+  }
+  const now = Date.now();
+  const nextEnd = now + SURGE_DURATION_MS;
+  await db
+    .update(strataRounds)
+    .set({
+      surgeEndsAt: nextEnd,
+      surgeByNickname: "Host",
+      status: round.status === "waiting" ? "active" : round.status,
+    })
+    .where(eq(strataRounds.id, round.id));
+  await db.insert(strataEvents).values({
+    roundId: round.id,
+    kind: "surge",
+    message: "Host started Surge",
+    actorNickname: "Host",
+  });
+  return { ok: true, surgeRemainingMs: SURGE_DURATION_MS };
+}
+
+async function applyHostLayerDamage(
+  fraction: number,
+  opts?: { allLayers?: boolean; revealCore?: boolean }
+) {
+  const db = await requireDb();
+  const current = await ensureCurrentRound();
+
+  return db.transaction(async (tx) => {
+    const [round] = await tx
+      .select()
+      .from(strataRounds)
+      .where(eq(strataRounds.id, current.id))
+      .for("update");
+
+    if (round.status === "completed") {
+      return { ok: false as const, error: "Round already completed." };
+    }
+
+    const cellHp = base64ToUint8(round.cellHpB64);
+    const graffiti = base64ToUint8(round.graffitiB64);
+    const owners = parseJsonSafe<Record<string, string>>(round.graffitiOwnersJson, {});
+    const hpChanges: [number, number][] = [];
+    const paintChanges: [number, number][] = [];
+    const brokenCells: number[] = [];
+
+    const clearIndex = (i: number) => {
+      if (cellHp[i] > 0) {
+        cellHp[i] = 0;
+        hpChanges.push([i, 0]);
+        brokenCells.push(i);
+      }
+      if (graffiti[i] > 0) {
+        graffiti[i] = 0;
+        delete owners[String(i)];
+        paintChanges.push([i, 0]);
+      }
+    };
+
+    if (opts?.allLayers || opts?.revealCore) {
+      for (let i = 0; i < TOTAL_SHELL_CELLS; i++) clearIndex(i);
+    } else if (round.currentLayer < SHELL_LAYERS.length) {
+      const layer = SHELL_LAYERS[round.currentLayer];
+      const alive: number[] = [];
+      for (let i = layer.startIndex; i < layer.startIndex + layer.cellCount; i++) {
+        if (cellHp[i] > 0) alive.push(i);
+      }
+      const n = Math.max(1, Math.ceil(alive.length * Math.max(0, Math.min(1, fraction))));
+      for (let i = 0; i < n && i < alive.length; i++) {
+        const pick = alive[Math.floor(Math.random() * alive.length)];
+        const at = alive.indexOf(pick);
+        if (at >= 0) alive.splice(at, 1);
+        clearIndex(pick);
+      }
+    }
+
+    const nextLayer = computeCurrentLayer(cellHp, round.coreHp);
+    const nextVersion = round.version + 1;
+    const layersBroken =
+      round.layersBrokenCount + (nextLayer > round.currentLayer ? nextLayer - round.currentLayer : 0);
+
+    if (brokenCells.length > 0) {
+      await tx
+        .update(strataDrawStrokes)
+        .set({ erased: true, version: nextVersion })
+        .where(
+          and(
+            eq(strataDrawStrokes.roundId, round.id),
+            eq(strataDrawStrokes.erased, false),
+            inArray(strataDrawStrokes.cellIndex, brokenCells)
+          )
+        );
+    }
+
+    await tx
+      .update(strataRounds)
+      .set({
+        currentLayer: nextLayer,
+        version: nextVersion,
+        cellHpB64: uint8ToBase64(cellHp),
+        graffitiB64: uint8ToBase64(graffiti),
+        graffitiOwnersJson: JSON.stringify(owners),
+        layersBrokenCount: layersBroken,
+        status: round.status === "waiting" ? "active" : round.status,
+      })
+      .where(eq(strataRounds.id, round.id));
+
+    await tx.insert(strataDeltas).values({
+      roundId: round.id,
+      version: nextVersion,
+      hpChangesJson: JSON.stringify(hpChanges),
+      paintChangesJson: JSON.stringify(paintChanges),
+    });
+
+    return { ok: true as const, currentLayer: nextLayer, broken: brokenCells.length };
+  });
+}
+
+export async function hostBreakLayerPercent(percent = 25) {
+  const fraction = Math.max(1, Math.min(100, percent)) / 100;
+  const out = await applyHostLayerDamage(fraction);
+  if (!out.ok) return out;
+  const db = await requireDb();
+  const round = await ensureCurrentRound();
+  await db.insert(strataEvents).values({
+    roundId: round.id,
+    kind: "layer_break",
+    message: `Host broke ${Math.round(percent)}% of the layer`,
+    actorNickname: "Host",
+  });
+  return out;
+}
+
+export async function hostRevealCore() {
+  const out = await applyHostLayerDamage(1, { revealCore: true });
+  if (!out.ok) return out;
+  const db = await requireDb();
+  const round = await ensureCurrentRound();
+  await db.insert(strataEvents).values({
+    roundId: round.id,
+    kind: "layer_break",
+    message: "Host revealed the core",
+    actorNickname: "Host",
+  });
+  return out;
+}
+
+export async function hostStartPrizeDraw() {
+  const db = await requireDb();
+  const current = await ensureCurrentRound();
+  let revealedCore = false;
+  if (current.currentLayer < 5 && current.status !== "completed") {
+    const revealed = await hostRevealCore();
+    if (!revealed.ok) return revealed;
+    revealedCore = true;
+  }
+
+  return db.transaction(async (tx) => {
+    const [round] = await tx
+      .select()
+      .from(strataRounds)
+      .where(eq(strataRounds.isCurrent, true))
+      .for("update");
+    if (!round) {
+      return { ok: false as const, error: "No round." };
+    }
+
+    if (Number(round.prizeDrawStartedAt || 0) > 0 && round.winnerNickname) {
+      return {
+        ok: true as const,
+        revealedCore,
+        drawStarted: false,
+        startedAt: Number(round.prizeDrawStartedAt),
+        winnerNickname: round.winnerNickname,
+        claimCode: round.claimCode,
+      };
+    }
+
+    const ticketRows = await tx
+      .select({
+        deviceId: strataPlayers.deviceId,
+        nickname: strataPlayers.nickname,
+        gems: strataPlayers.gems,
+        taps: strataPlayers.taps,
+        isSim: strataPlayers.isSim,
+      })
+      .from(strataPlayers)
+      .where(and(eq(strataPlayers.roundId, round.id), eq(strataPlayers.isRemoved, false)));
+    const picked = selectPrizeWinnerFromRows(ticketRows);
+    const now = Date.now();
+    if (!picked) {
+      await tx
+        .update(strataRounds)
+        .set({ prizeDrawStartedAt: now })
+        .where(eq(strataRounds.id, round.id));
+      await tx.insert(strataEvents).values({
+        roundId: round.id,
+        kind: "prize_draw",
+        message: "Prize draw started",
+        actorNickname: "Host",
+      });
+      return {
+        ok: true as const,
+        revealedCore,
+        drawStarted: true,
+        startedAt: now,
+        winnerNickname: null,
+        claimCode: null,
+      };
+    }
+
+    const claimCode = generateClaimCode();
+    await tx
+      .update(strataRounds)
+      .set({
+        winnerDeviceId: picked.deviceId,
+        winnerNickname: picked.nickname,
+        claimCode,
+        prizeDrawStartedAt: now,
+        prizeDelivered: false,
+        prizeChoice: null,
+      })
+      .where(eq(strataRounds.id, round.id));
+    await tx.insert(strataEvents).values({
+      roundId: round.id,
+      kind: "prize_draw",
+      message: "Prize draw started",
+      actorNickname: "Host",
+    });
+    await tx.insert(strataEvents).values({
+      roundId: round.id,
+      kind: "prize_winner",
+      message: `${picked.nickname} won the prize`,
+      actorNickname: picked.nickname,
+    });
+    return {
+      ok: true as const,
+      revealedCore,
+      drawStarted: true,
+      startedAt: now,
+      winnerNickname: picked.nickname,
+      claimCode,
+    };
+  });
+}
+
 export async function hostUpdateCopy(opts: { prizeText?: string; charityName?: string }) {
   const db = await requireDb();
   const round = await ensureCurrentRound();
@@ -2795,6 +3210,10 @@ export async function hostResetSphere() {
     prizeText: round.prizeText,
     charityName: round.charityName,
     useDemoDefault1x: round.autoBalanceFactor === 1,
+    demoSize: parseDemoSize(round.demoSize),
+    simEnabled: round.simEnabled,
+    simPlayerCount: round.simPlayerCount,
+    simTapRate: round.simTapRate,
   });
 }
 
@@ -2985,6 +3404,19 @@ export async function getHostDashboard() {
   const medianLatencyMs =
     sortedLat.length > 0 ? sortedLat[Math.floor(sortedLat.length / 2)] : 0;
 
+  const tenSecAgoDate = new Date(tenSecAgo);
+  const recentDeltas = await db
+    .select({ hpChangesJson: strataDeltas.hpChangesJson })
+    .from(strataDeltas)
+    .where(and(eq(strataDeltas.roundId, round.id), gte(strataDeltas.createdAt, tenSecAgoDate)));
+  let recentHits = 0;
+  for (const d of recentDeltas) {
+    recentHits += parseJsonSafe<[number, number][]>(d.hpChangesJson, []).length;
+  }
+  const tapsPerMin = Math.round(recentHits * 6);
+  const cellHp = base64ToUint8(round.cellHpB64);
+  const tilesLeft = countTilesLeft(cellHp, round.coreHp, round.currentLayer);
+
   return {
     round: {
       id: round.id,
@@ -3007,6 +3439,8 @@ export async function getHostDashboard() {
       simEnabled: round.simEnabled,
       simPlayerCount: round.simPlayerCount,
       simTapRate: round.simTapRate,
+      simSpeed: simSpeedFromTapRate(Number(round.simTapRate || HUMAN_BOT_TAP_RATE)),
+      demoSize: parseDemoSize(round.demoSize),
       totalTaps: round.totalTaps,
       graffitiWipes: round.graffitiWipes,
       layersBrokenCount: round.layersBrokenCount,
@@ -3019,6 +3453,8 @@ export async function getHostDashboard() {
       playersSeen10s,
       reqPerSec,
       medianLatencyMs,
+      tapsPerMin,
+      tilesLeft,
     },
   };
 }
@@ -3282,63 +3718,6 @@ export async function setSoundSlotVolume(slotKey: string, volume: number) {
     .values({ slotKey: normKey, volume: clamped })
     .onDuplicateKeyUpdate({ set: { volume: clamped } });
   return { ok: true, slotKey: normKey, volume: clamped };
-}
-
-export async function hostStartPrizeDraw() {
-  const db = await requireDb();
-  const current = await ensureCurrentRound();
-  return db.transaction(async (tx) => {
-    const [round] = await tx
-      .select()
-      .from(strataRounds)
-      .where(eq(strataRounds.id, current.id))
-      .for("update");
-    const ticketRows = await tx
-      .select({
-        deviceId: strataPlayers.deviceId,
-        nickname: strataPlayers.nickname,
-        gems: strataPlayers.gems,
-        taps: strataPlayers.taps,
-        isSim: strataPlayers.isSim,
-      })
-      .from(strataPlayers)
-      .where(and(eq(strataPlayers.roundId, round.id), eq(strataPlayers.isRemoved, false)));
-    const picked = selectPrizeWinnerFromRows(ticketRows);
-    if (!picked) {
-      return { ok: false, error: "No tickets yet." };
-    }
-    const now = Date.now();
-    const claimCode = generateClaimCode();
-    await tx
-      .update(strataRounds)
-      .set({
-        winnerDeviceId: picked.deviceId,
-        winnerNickname: picked.nickname,
-        claimCode,
-        prizeDrawStartedAt: now,
-        prizeDelivered: false,
-        prizeChoice: null,
-      })
-      .where(eq(strataRounds.id, round.id));
-    await tx.insert(strataEvents).values({
-      roundId: round.id,
-      kind: "prize_draw",
-      message: "Prize draw started",
-      actorNickname: "Host",
-    });
-    await tx.insert(strataEvents).values({
-      roundId: round.id,
-      kind: "prize_winner",
-      message: `${picked.nickname} won the prize`,
-      actorNickname: picked.nickname,
-    });
-    return {
-      ok: true,
-      winnerNickname: picked.nickname,
-      claimCode,
-      prizeDrawStartedAt: now,
-    };
-  });
 }
 
 export async function listHostMemes() {

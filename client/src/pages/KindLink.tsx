@@ -1,6 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useRoute } from "wouter";
-import { Coins, Share2, Sparkles } from "lucide-react";
 import { SHAR_LINK_REWARD_COINS } from "@shared/strata";
 import { getOrCreateDeviceId } from "@/strata/clientApi";
 import { soundEngine } from "@/strata/soundEngine";
@@ -70,59 +69,40 @@ export default function KindLink() {
   };
 
   return (
-    <div
-      className="min-h-screen flex items-center justify-center p-5"
-      style={{
-        background:
-          "radial-gradient(circle at 50% 45%, rgba(251, 191, 36, 0.12) 0%, rgba(6, 7, 11, 1) 65%)",
-      }}
-    >
-      <div className="w-full max-w-sm rounded-3xl strata-glass border border-white/15 p-7 text-center shadow-2xl">
-        <div className="w-12 h-12 rounded-2xl bg-amber-400/15 border border-amber-300/30 flex items-center justify-center mx-auto mb-5">
-          <Share2 className="w-6 h-6 text-amber-300" />
-        </div>
-
-        <p className="text-xs uppercase tracking-[0.22em] text-slate-400">Shar</p>
+    <div className="min-h-screen flex items-center justify-center p-5 bg-black text-white font-grotesk">
+      <div className="w-full max-w-sm shar-panel rounded-2xl p-7 text-center">
+        <p className="font-doto text-xs tracking-[0.3em]">SHAR</p>
 
         {loading ? (
-          <p className="text-sm text-slate-400 mt-4">Loading...</p>
+          <p className="text-sm text-neutral-400 mt-4">Loading</p>
         ) : senderNickname ? (
           <>
-            <h1 className="text-2xl font-light text-white mt-2">
-              {senderNickname} invited you
-            </h1>
-
-            <div className="mt-4 inline-flex items-center gap-1.5 rounded-full bg-amber-400/15 border border-amber-300/30 px-3.5 py-1.5 text-sm font-medium text-amber-200 tabular-nums">
-              <Coins className="w-4 h-4 text-amber-300" />
-              +{SHAR_LINK_REWARD_COINS} each
-            </div>
+            <h1 className="text-2xl mt-3">{senderNickname} invited you</h1>
+            <p className="mt-3 font-doto text-sm">+{SHAR_LINK_REWARD_COINS} each</p>
 
             {claimed ? (
-              <div className="mt-6 rounded-2xl bg-emerald-500/15 border border-emerald-400/30 px-4 py-3 text-sm text-emerald-200">
-                +{SHAR_LINK_REWARD_COINS} coins
-              </div>
+              <p className="mt-6 text-sm">+{SHAR_LINK_REWARD_COINS} coins</p>
             ) : (
               <button
                 type="button"
                 disabled={claiming}
                 onClick={handleJoin}
-                className="mt-6 w-full min-h-[54px] rounded-2xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-semibold text-base flex items-center justify-center gap-2 transition disabled:opacity-60"
+                className="mt-6 w-full min-h-[52px] shar-pill-on text-base disabled:opacity-60"
               >
-                <Sparkles className="w-5 h-5" />
-                {claiming ? "Joining..." : "Join Shar"}
+                {claiming ? "Joining" : "Join Shar"}
               </button>
             )}
 
-            {error && <p className="mt-4 text-xs text-rose-300">{error}</p>}
+            {error && <p className="mt-4 text-xs text-[#D71921]">{error}</p>}
           </>
         ) : (
           <>
-            <h1 className="text-xl font-light text-white mt-2">Link unavailable</h1>
-            {error && <p className="text-xs text-slate-400 mt-2">{error}</p>}
+            <h1 className="text-xl mt-3">Link unavailable</h1>
+            {error && <p className="text-xs text-neutral-400 mt-2">{error}</p>}
             <button
               type="button"
               onClick={() => navigate("/")}
-              className="mt-6 w-full min-h-[48px] rounded-2xl bg-white text-slate-950 text-sm font-medium"
+              className="mt-6 w-full min-h-[48px] shar-pill-on text-sm"
             >
               Open Shar
             </button>

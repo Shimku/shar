@@ -5,8 +5,10 @@ import {
   CORE_CELL_INDEX,
   CORE_LAYER,
   INK_TANK_MAX,
+  PLAYER_POLL_MS,
   INK_TANK_REFILL_INTERVAL_MS,
   MAX_TAPS_PER_SECOND,
+  SWEEP_DURATION_MS,
   SHELL_LAYERS,
   SHOCKWAVE_BREAK_COUNT,
   STAMP_COIN_COST,
@@ -30,16 +32,14 @@ import {
 import {
   Coins,
   Diamond,
-  Hammer,
+  HelpCircle,
   Paintbrush,
-  Sparkles,
   User,
   Volume2,
   VolumeX,
-  Waves,
   WifiOff,
   Wrench,
-  Zap,
+  X,
 } from "lucide-react";
 import {
   SphereCanvas,
@@ -61,6 +61,7 @@ import {
   type QueuedTap,
   type SharPrefs,
 } from "@/strata/clientApi";
+import { startSyncLoop } from "@/strata/syncLoop";
 import { WorkshopSheet } from "@/strata/WorkshopSheet";
 import { GraffitiDrawer, type PreparedStamp } from "@/strata/GraffitiDrawer";
 import {
@@ -214,6 +215,9 @@ export default function Home() {
   const [toolsOpen, setToolsOpen] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [howToOpen, setHowToOpen] = useState(false);
+  const [sweepUntil, setSweepUntil] = useState(0);
+  const sweepUntilRef = useRef(0);
 
   // Network health & offline practice
   const [reconnecting, setReconnecting] = useState(false);
@@ -237,9 +241,28 @@ export default function Home() {
 
   // Disarm automatically if charges run out or leaving Play mode
   useEffect(() => {
-    if (armedTool === "chisel" && chiselCharges <= 0) setArmedTool(null);
+    if (armedTool === "chisel" && chiselCharges <= 0 && sweepUntilRef.current <= Date.now()) {
+      setArmedTool(null);
+    }
     if (armedTool === "shockwave" && shockwaveCharges <= 0) setArmedTool(null);
   }, [armedTool, chiselCharges, shockwaveCharges]);
+
+  useEffect(() => {
+    if (sweepUntil <= 0) return;
+    const left = sweepUntil - Date.now();
+    if (left <= 0) {
+      sweepUntilRef.current = 0;
+      setSweepUntil(0);
+      if (mode === "play") setRotateLock(false);
+      return;
+    }
+    const t = window.setTimeout(() => {
+      sweepUntilRef.current = 0;
+      setSweepUntil(0);
+      if (mode === "play") setRotateLock(false);
+    }, left);
+    return () => window.clearTimeout(t);
+  }, [sweepUntil, mode]);
 
   useEffect(() => {
     if (mode !== "play" && armedTool !== null) setArmedTool(null);
@@ -278,7 +301,7 @@ export default function Home() {
       const gained = dt / INK_TANK_REFILL_INTERVAL_MS;
       const next = Math.min(INK_TANK_MAX, inkTankRef.current + gained);
       inkTankRef.current = next;
-      setInkTank(Math.floor(next));
+      setInkTank(next);
     }, 180);
     return () => window.clearInterval(id);
   }, []);
@@ -421,7 +444,15 @@ export default function Home() {
         window.setTimeout(() => setShowCoreCinematic(false), 4000);
       }
 
-      setRound(srvRound);
+      const startedAt =
+        Number(srvRound.prizeDrawStartedAt || 0) ||
+        Number(
+          (srvRound as { prizeDraw?: { startedAt?: number } }).prizeDraw?.startedAt || 0
+        );
+      if (startedAt > 0 && roundRef.current.prizeDrawStartedAt === 0) {
+        soundEngine.playUiEvent("prize_draw");
+      }
+      setRound({ ...srvRound, prizeDrawStartedAt: startedAt });
       if (typeof data.charityTotalPence === "number") {
         setCharityTotalPence(data.charityTotalPence);
       }
@@ -497,9 +528,33 @@ export default function Home() {
     [offlinePractice, prefs.hapticsEnabled, pushToast, rebuildStrokesByCell, refreshLayerRemaining, stampsWithSecrets]
   );
 
+  const seenRemoteTapsRef = useRef<Set<string>>(new Set());
+
+  const applyRecentTaps = useCallback(
+    (taps: { cellIndex: number; deviceId: string; ts: number }[] | undefined) => {
+      if (!Array.isArray(taps) || taps.length === 0) return;
+      const now = Date.now();
+      for (const tap of taps) {
+        if (tap.deviceId === deviceId) continue;
+        if (now - tap.ts > 2500) continue;
+        const key = `${tap.deviceId}:${tap.ts}:${tap.cellIndex}`;
+        if (seenRemoteTapsRef.current.has(key)) continue;
+        seenRemoteTapsRef.current.add(key);
+        if (tap.cellIndex >= 0 && tap.cellIndex < TOTAL_SHELL_CELLS) {
+          const layer = getLayerForCell(tap.cellIndex);
+          sphereRef.current?.triggerTapImpact(tap.cellIndex, layer.index);
+        }
+      }
+      if (seenRemoteTapsRef.current.size > 80) {
+        seenRemoteTapsRef.current = new Set(Array.from(seenRemoteTapsRef.current).slice(-40));
+      }
+    },
+    [deviceId]
+  );
+
   // Flush queued batches (idempotent, persisted in localStorage)
   const flushQueue = useCallback(async () => {
-    if (flushingRef.current) return;
+    if (flushingRef.current) return false;
 
     if (
       stagedTapsRef.current.length > 0 ||
@@ -517,7 +572,7 @@ export default function Home() {
       savePendingBatches(pendingBatchesRef.current);
     }
 
-    if (pendingBatchesRef.current.length === 0) return;
+    if (pendingBatchesRef.current.length === 0) return false;
     flushingRef.current = true;
 
     try {
@@ -550,8 +605,10 @@ export default function Home() {
         setOfflinePractice(false);
 
         applyServerState(data);
+        applyRecentTaps(data.recentTaps);
       }
-    } catch {
+      return true;
+    } catch (err) {
       const now = Date.now();
       if (offlineSinceRef.current === null) offlineSinceRef.current = now;
       setReconnecting(true);
@@ -559,27 +616,27 @@ export default function Home() {
         setOfflinePractice(true);
       }
       backoffMsRef.current = Math.min(8000, backoffMsRef.current * 1.5);
+      throw err;
     } finally {
       flushingRef.current = false;
     }
-  }, [applyServerState, deviceId, nickname]);
+  }, [applyRecentTaps, applyServerState, deviceId, nickname]);
 
-  // 700ms batch flush loop
+  // 400ms poll: batch taps when pending, otherwise GET state. Never overlaps.
   useEffect(() => {
-    const id = window.setInterval(() => {
-      void flushQueue();
-    }, 700);
-    return () => window.clearInterval(id);
-  }, [flushQueue]);
-
-  // ~1s HTTP polling loop with exponential backoff + jitter
-  useEffect(() => {
-    let cancelled = false;
-    let timerId: number | null = null;
-
-    const poll = async () => {
-      if (cancelled) return;
-      try {
+    return startSyncLoop({
+      intervalMs: PLAYER_POLL_MS,
+      pauseWhenHidden: true,
+      tick: async () => {
+        const hadWork =
+          stagedTapsRef.current.length > 0 ||
+          stagedStrokesRef.current.length > 0 ||
+          stagedEraseOpsRef.current.length > 0 ||
+          pendingBatchesRef.current.length > 0;
+        if (hadWork) {
+          await flushQueue();
+          return;
+        }
         const params = new URLSearchParams({ deviceId, nickname });
         if (roundRef.current.id > 0) {
           params.set("roundId", String(roundRef.current.id));
@@ -590,45 +647,40 @@ export default function Home() {
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
-        if (cancelled) return;
 
         offlineSinceRef.current = null;
         backoffMsRef.current = 1000;
-        setReconnecting(false);
         if (offlinePractice) {
           setOfflinePractice(false);
           pushToast("Reconnected");
         }
         applyServerState(data);
-        if (pendingBatchesRef.current.length > 0) {
-          void flushQueue();
+        applyRecentTaps(data.recentTaps);
+      },
+      onStatus: (status) => {
+        setReconnecting(status === "reconnecting");
+        if (status === "reconnecting") {
+          const now = Date.now();
+          if (offlineSinceRef.current === null) offlineSinceRef.current = now;
+          if (now - offlineSinceRef.current >= 10_000 && !offlinePractice) {
+            setOfflinePractice(true);
+            practiceHpRef.current = new Uint8Array(cellHpRef.current);
+            practiceCoreHpRef.current = Math.max(10, roundRef.current.coreHp || 60);
+          }
+        } else {
+          offlineSinceRef.current = null;
         }
-      } catch {
-        if (cancelled) return;
-        const now = Date.now();
-        if (offlineSinceRef.current === null) offlineSinceRef.current = now;
-        setReconnecting(true);
-        if (now - offlineSinceRef.current >= 10_000 && !offlinePractice) {
-          setOfflinePractice(true);
-          practiceHpRef.current = new Uint8Array(cellHpRef.current);
-          practiceCoreHpRef.current = Math.max(10, roundRef.current.coreHp || 60);
-        }
-        backoffMsRef.current = Math.min(8000, Math.round(backoffMsRef.current * 1.5));
-      }
-
-      if (!cancelled) {
-        const jitter = Math.floor(Math.random() * 250);
-        const delay = offlineSinceRef.current ? backoffMsRef.current + jitter : 1000 + jitter;
-        timerId = window.setTimeout(poll, delay);
-      }
-    };
-
-    void poll();
-    return () => {
-      cancelled = true;
-      if (timerId) window.clearTimeout(timerId);
-    };
-  }, [applyServerState, deviceId, flushQueue, nickname, offlinePractice, pushToast]);
+      },
+    });
+  }, [
+    applyRecentTaps,
+    applyServerState,
+    deviceId,
+    flushQueue,
+    nickname,
+    offlinePractice,
+    pushToast,
+  ]);
 
   // Combo decay timer
   useEffect(() => {
@@ -650,7 +702,7 @@ export default function Home() {
   const handleInkConsume = useCallback((amount: number) => {
     const next = Math.max(0, inkTankRef.current - amount);
     inkTankRef.current = next;
-    setInkTank(Math.floor(next));
+    setInkTank(next);
   }, []);
 
   const handleStrokeComplete = useCallback(
@@ -874,15 +926,22 @@ export default function Home() {
       }
 
       const surgeLive = curRound.surgeRemainingMs > 0;
-      const useChisel = armedTool === "chisel" && chiselCharges > 0;
+      const sweepLive = sweepUntilRef.current > now;
+      const useChisel =
+        armedTool === "chisel" && (sweepLive || chiselCharges > 0);
       const useShockwave = armedTool === "shockwave" && shockwaveCharges > 0;
 
       if (useChisel) {
-        setChiselCharges((c) => Math.max(0, c - 1));
-        soundEngine.playUiEvent("sweep_activate");
+        if (!sweepLive) {
+          setChiselCharges((c) => Math.max(0, c - 1));
+          sweepUntilRef.current = now + SWEEP_DURATION_MS;
+          setSweepUntil(sweepUntilRef.current);
+          setRotateLock(true);
+          soundEngine.playUiEvent("sweep_activate");
+        }
       } else if (useShockwave) {
         setShockwaveCharges((c) => Math.max(0, c - 1));
-        setArmedTool(null); // one use -> disarm immediately
+        setArmedTool(null);
         soundEngine.playUiEvent("blast_hit");
       }
 
@@ -903,6 +962,10 @@ export default function Home() {
             (c) => cellHpRef.current[c] > 0
           );
           sphereRef.current?.triggerShockwave(cellIndex);
+        } else if (surgeLive && !useChisel) {
+          targetCells = getNearestCellsInLayer(cellIndex, 3).filter(
+            (c) => cellHpRef.current[c] > 0
+          );
         }
 
         let anyBroke = false;
@@ -972,6 +1035,18 @@ export default function Home() {
     ]
   );
 
+  useEffect(() => {
+    if (sweepUntil <= Date.now()) return;
+    const id = window.setInterval(() => {
+      if (sweepUntilRef.current <= Date.now()) {
+        setSweepUntil(0);
+      } else {
+        setSweepUntil(sweepUntilRef.current);
+      }
+    }, 100);
+    return () => window.clearInterval(id);
+  }, [sweepUntil]);
+
   const toggleArmTool = (tool: "chisel" | "shockwave") => {
     soundEngine.unlock();
     soundEngine.playUiEvent("ui_tick");
@@ -984,60 +1059,37 @@ export default function Home() {
       ? SHELL_LAYERS[round.currentLayer]
       : CORE_LAYER;
 
-  const layerTotal =
-    round.currentLayer < SHELL_LAYERS.length
-      ? SHELL_LAYERS[round.currentLayer].cellCount
-      : Math.max(1, round.coreMaxHp);
-  const progressPct = Math.max(
-    0,
-    Math.min(100, Math.round(((layerTotal - layerRemaining) / layerTotal) * 100))
-  );
-
-  const hasQuickPowerups = chiselCharges > 0 || shockwaveCharges > 0;
-  const anyModalOpen = toolsOpen || profileOpen || settingsOpen || stampTargetCell !== null;
+  const hasQuickPowerups = chiselCharges > 0 || shockwaveCharges > 0 || sweepUntil > Date.now();
+  const anyModalOpen =
+    toolsOpen || profileOpen || settingsOpen || stampTargetCell !== null || howToOpen;
   const interactionMode: "play" | "draw" | "stamp" =
     mode === "play" ? "play" : drawTool === "stamp" ? "stamp" : "draw";
   const surgeSecs = Math.ceil(round.surgeRemainingMs / 1000);
+  const sweepSecs = Math.max(0, Math.ceil((sweepUntil - Date.now()) / 1000));
+  const sweepActiveNow = sweepUntil > Date.now();
 
   return (
-    <div className="flex flex-col w-full h-[100dvh] overflow-hidden select-none bg-[#060910]">
-      {/* TOP BAR: Single compact row, reserved height, NEVER overlaps sphere */}
-      <header className="shrink-0 z-20 w-full max-w-xl mx-auto px-3 pt-2.5 pb-1.5">
+    <div className="flex flex-col w-full h-[100dvh] overflow-hidden select-none bg-black text-white font-grotesk">
+      <header className="shrink-0 z-20 w-full max-w-xl mx-auto px-3 pt-2 pb-1">
         <div className="flex items-center justify-between gap-2">
-          {/* 1. Player name pill */}
           <button
             type="button"
             onClick={() => setProfileOpen(true)}
-            className="min-h-[40px] px-2.5 rounded-full strata-glass flex items-center gap-1.5 text-xs text-slate-200 hover:bg-white/10 transition max-w-[118px] shrink-0"
+            className="min-h-[36px] px-3 shar-pill flex items-center gap-1.5 text-xs max-w-[120px] shrink-0"
           >
-            <User className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-            <span className="truncate font-medium">{nickname}</span>
+            <User className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">{nickname}</span>
           </button>
 
-          {/* 2. Layer name with tiles-left bar */}
-          <div className="flex-1 min-w-0 max-w-[175px] flex flex-col justify-center px-1">
-            <div className="flex items-center justify-between gap-1.5 text-[11px] leading-none mb-1.5">
-              <span className="flex items-center gap-1.5 font-medium text-white truncate">
-                <span
-                  className="w-2 h-2 rounded-full shrink-0"
-                  style={{ backgroundColor: currentLayerDef.accentHex }}
-                />
-                {round.currentLayer === 6 ? "Core" : currentLayerDef.name}
-              </span>
-              <span className="text-slate-400 tabular-nums shrink-0">{layerRemaining}</span>
-            </div>
-            <div className="h-1.5 w-full rounded-full bg-white/10 overflow-hidden">
-              <div
-                className="h-full rounded-full transition-all duration-300"
-                style={{
-                  width: `${progressPct}%`,
-                  backgroundColor: currentLayerDef.accentHex,
-                }}
-              />
-            </div>
+          <div className="flex-1 min-w-0 flex flex-col items-center justify-center px-1">
+            <p className="font-doto text-sm tracking-wide uppercase leading-none">
+              {round.currentLayer === 6 ? "Core" : currentLayerDef.name}
+            </p>
+            <p className="font-doto text-xs text-neutral-400 leading-none mt-1">
+              {layerRemaining} left
+            </p>
           </div>
 
-          {/* 3. Coins + 4. Sound toggle */}
           <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
@@ -1046,19 +1098,26 @@ export default function Home() {
                 setToolsOpen(true);
               }}
               aria-label="Coins"
-              className="min-h-[40px] px-2.5 rounded-full strata-glass flex items-center gap-1 text-xs font-medium text-amber-300 tabular-nums hover:bg-white/10 transition"
+              className="min-h-[36px] px-3 shar-pill flex items-center gap-1 text-xs"
             >
               <Coins className="w-3.5 h-3.5" />
-              {coins}
+              <span className="font-doto">{coins}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setHowToOpen(true)}
+              aria-label="How to play"
+              className="min-w-[36px] min-h-[36px] shar-pill flex items-center justify-center"
+            >
+              <HelpCircle className="w-4 h-4" />
             </button>
             <div
-              className="min-h-[40px] px-2.5 rounded-full strata-glass flex items-center gap-1 text-xs font-medium text-white tabular-nums"
+              className="min-h-[36px] px-3 shar-pill flex items-center gap-1 text-xs"
               aria-label="Gems"
             >
               <Diamond className="w-3.5 h-3.5 text-[#D71921]" />
-              {gems}
+              <span className="font-doto">{gems}</span>
             </div>
-
             <button
               type="button"
               onClick={() => {
@@ -1066,12 +1125,12 @@ export default function Home() {
                 updatePrefs({ soundEnabled: !prefs.soundEnabled });
               }}
               aria-label={prefs.soundEnabled ? "Mute" : "Sound"}
-              className="min-w-[40px] min-h-[40px] rounded-full strata-glass flex items-center justify-center text-slate-300 hover:text-white transition"
+              className="min-w-[36px] min-h-[36px] shar-pill flex items-center justify-center"
             >
               {prefs.soundEnabled ? (
                 <Volume2 className="w-4 h-4" />
               ) : (
-                <VolumeX className="w-4 h-4 text-slate-500" />
+                <VolumeX className="w-4 h-4 text-neutral-500" />
               )}
             </button>
           </div>
@@ -1083,7 +1142,7 @@ export default function Home() {
         <SphereCanvas
           ref={sphereRef}
           interactionMode={interactionMode}
-          rotateLock={rotateLock}
+          rotateLock={rotateLock || sweepActiveNow}
           armedTool={armedTool}
           drawColorIdx={selectedColor}
           drawBrushSize={brushSize}
@@ -1101,39 +1160,38 @@ export default function Home() {
           finalStretch={round.currentLayer === 5}
         />
 
-        {/* Minimal transient pills only when active */}
-        {(reconnecting || offlinePractice || round.surgeRemainingMs > 0) && (
+        {round.surgeRemainingMs > 0 && <div className="shar-surge-edge" />}
+
+        {(reconnecting || offlinePractice || round.surgeRemainingMs > 0 || sweepActiveNow) && (
           <div className="pointer-events-none absolute top-2 inset-x-0 z-10 flex flex-wrap items-center justify-center gap-1.5 px-3">
             {offlinePractice ? (
-              <div className="rounded-full bg-slate-900/90 border border-amber-400/35 px-3 py-1 text-xs text-amber-200 flex items-center gap-1.5">
+              <div className="shar-pill px-3 py-1 text-xs flex items-center gap-1.5">
                 <WifiOff className="w-3.5 h-3.5" />
                 Offline
               </div>
             ) : reconnecting ? (
-              <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-500/15 border border-amber-400/30 px-2.5 py-1 text-[11px] text-amber-200">
-                <span className="w-2 h-2 rounded-full bg-amber-400 animate-pulse" />
-                Reconnecting
-              </span>
+              <span className="shar-pill px-3 py-1 text-xs">Reconnecting</span>
             ) : null}
 
             {round.surgeRemainingMs > 0 && (
-              <div className="rounded-full bg-amber-400/20 border border-amber-300/40 px-3 py-1 text-xs text-amber-200 font-medium flex items-center gap-1.5 tabular-nums">
-                <Zap className="w-3.5 h-3.5" />
-                Surge · {surgeSecs}s
+              <div className="rounded-full border border-[#D71921] px-3 py-1 text-xs text-[#D71921] font-doto">
+                Surge {surgeSecs}s
               </div>
+            )}
+            {sweepActiveNow && (
+              <div className="shar-pill px-3 py-1 text-xs font-doto">Sweep {sweepSecs}s</div>
             )}
           </div>
         )}
 
-        {/* Floating Toast */}
         {secretReveal && (
-          <div className="pointer-events-none absolute inset-0 z-30 flex flex-col items-center justify-center gap-3 bg-black/55">
+          <div className="pointer-events-none absolute inset-0 z-30 flex flex-col items-center justify-center gap-3 bg-black/70">
             <img
               src={secretReveal.memeUrl}
               alt=""
               className="w-40 h-40 object-cover rounded-2xl border border-white"
             />
-            <p className="text-sm text-white">{secretReveal.finderNickname} found a secret</p>
+            <p className="font-doto text-sm">{secretReveal.finderNickname} found a secret</p>
           </div>
         )}
 
@@ -1148,7 +1206,7 @@ export default function Home() {
 
         {toastText && (
           <div className="pointer-events-none absolute top-3 inset-x-0 z-20 flex justify-center px-4">
-            <div className="rounded-full bg-white text-slate-950 px-3.5 py-1.5 text-xs font-medium shadow-lg">
+            <div className="rounded-full bg-white text-black px-3.5 py-1.5 text-xs">
               {toastText}
             </div>
           </div>
@@ -1177,97 +1235,67 @@ export default function Home() {
           />
         )}
 
-        {/* Targeted owned power-up arm/disarm buttons */}
         {hasQuickPowerups && (
           <div className="flex items-center justify-center gap-2">
-            {chiselCharges > 0 && (
+            {(chiselCharges > 0 || sweepActiveNow) && (
               <button
                 type="button"
                 onClick={() => toggleArmTool("chisel")}
-                className={`min-h-[42px] px-4 rounded-full text-xs font-medium flex items-center gap-1.5 shadow-lg backdrop-blur-md transition tabular-nums border ${
-                  armedTool === "chisel"
-                    ? "bg-sky-400 text-slate-950 border-sky-200 ring-2 ring-sky-300/70 shadow-sky-400/35"
-                    : "bg-sky-400/15 hover:bg-sky-400/25 border-sky-300/40 text-sky-100"
+                className={`min-h-[36px] px-4 text-xs flex items-center gap-1.5 font-doto ${
+                  armedTool === "chisel" ? "shar-pill-on" : "shar-pill"
                 }`}
               >
-                <Hammer className="w-3.5 h-3.5" />
-                <span>Chisel</span>
-                <span
-                  className={`rounded-full px-1.5 py-0.5 text-[10px] font-semibold ${
-                    armedTool === "chisel"
-                      ? "bg-slate-950 text-sky-300"
-                      : "bg-sky-300 text-slate-950"
-                  }`}
-                >
-                  {chiselCharges}
-                </span>
+                Sweep
+                <span>{sweepActiveNow ? `${sweepSecs}s` : chiselCharges}</span>
               </button>
             )}
             {shockwaveCharges > 0 && (
               <button
                 type="button"
                 onClick={() => toggleArmTool("shockwave")}
-                className={`min-h-[42px] px-4 rounded-full text-xs font-medium flex items-center gap-1.5 shadow-lg backdrop-blur-md transition tabular-nums border ${
-                  armedTool === "shockwave"
-                    ? "bg-amber-400 text-slate-950 border-amber-200 ring-2 ring-amber-300/70 shadow-amber-400/35"
-                    : "bg-amber-400/15 hover:bg-amber-400/25 border-amber-300/40 text-amber-100"
+                className={`min-h-[36px] px-4 text-xs flex items-center gap-1.5 font-doto ${
+                  armedTool === "shockwave" ? "shar-pill-on" : "shar-pill"
                 }`}
               >
-                <Waves className="w-3.5 h-3.5" />
-                <span>Shockwave</span>
-                <span
-                  className={`rounded-full px-1.5 py-0.5 text-[10px] font-semibold ${
-                    armedTool === "shockwave"
-                      ? "bg-slate-950 text-amber-300"
-                      : "bg-amber-300 text-slate-950"
-                  }`}
-                >
-                  {shockwaveCharges}
-                </span>
+                Blast
+                <span>{shockwaveCharges}</span>
               </button>
             )}
           </div>
         )}
 
-        <div className="flex items-center justify-between gap-2">
-          {/* Play / Draw Toggle */}
-          <div className="flex items-center rounded-2xl strata-glass p-1">
+        <div className="flex items-center gap-2">
+          <div className="flex items-center shar-pill p-0.5">
             <button
               type="button"
               onClick={() => setMode("play")}
-              className={`min-h-[44px] px-4 rounded-xl text-xs font-medium flex items-center gap-1.5 transition ${
-                mode === "play"
-                  ? "bg-white text-slate-950 shadow-sm"
-                  : "text-slate-300 hover:text-white"
+              className={`min-h-[36px] px-4 rounded-full text-xs ${
+                mode === "play" ? "bg-white text-black" : "text-white"
               }`}
             >
-              <Sparkles className="w-4 h-4" />
               Play
             </button>
             <button
               type="button"
               onClick={() => setMode("draw")}
-              className={`min-h-[44px] px-4 rounded-xl text-xs font-medium flex items-center gap-1.5 transition ${
-                mode === "draw"
-                  ? "bg-white text-slate-950 shadow-sm"
-                  : "text-slate-300 hover:text-white"
+              className={`min-h-[36px] px-4 rounded-full text-xs flex items-center gap-1.5 ${
+                mode === "draw" ? "bg-white text-black" : "text-white"
               }`}
             >
-              <Paintbrush className="w-4 h-4" />
+              <Paintbrush className="w-3.5 h-3.5" />
               Draw
             </button>
           </div>
 
-          {/* Tools Button */}
           <button
             type="button"
             onClick={() => {
               soundEngine.unlock();
               setToolsOpen(true);
             }}
-            className="flex-1 min-h-[52px] rounded-2xl strata-glass border-amber-400/25 hover:bg-white/10 px-4 flex items-center justify-center gap-2 text-sm font-medium text-white transition"
+            className="flex-1 min-h-[40px] shar-pill px-4 flex items-center justify-center gap-2 text-sm"
           >
-            <Wrench className="w-4 h-4 text-amber-300" />
+            <Wrench className="w-4 h-4" />
             Tools
           </button>
         </div>
@@ -1275,11 +1303,11 @@ export default function Home() {
 
       {/* Instant Single-Tile Stamp Modal */}
       {stampTargetCell !== null && preparedStamp && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs">
-          <div className="w-full max-w-xs rounded-3xl strata-glass border border-white/15 p-5 shadow-2xl">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4">
+          <div className="w-full max-w-xs shar-panel rounded-2xl p-5">
             <div className="flex items-center gap-3.5 mb-4">
               <div
-                className="w-14 h-14 bg-white/10 p-0.5 shrink-0 flex items-center justify-center"
+                className="w-14 h-14 border border-white p-0.5 shrink-0 flex items-center justify-center"
                 style={HEX_CLIP_STYLE}
               >
                 <img
@@ -1289,7 +1317,7 @@ export default function Home() {
                   style={HEX_CLIP_STYLE}
                 />
               </div>
-              <h3 className="text-base font-medium text-white">Place stamp</h3>
+              <h3 className="text-base">Place stamp</h3>
             </div>
 
             <div className="grid grid-cols-2 gap-2">
@@ -1297,28 +1325,53 @@ export default function Home() {
                 type="button"
                 disabled={stampBusy || coins < STAMP_COIN_COST}
                 onClick={() => void submitSingleTileStamp("coins")}
-                className="min-h-[46px] rounded-xl bg-white/10 hover:bg-white/15 text-white text-sm font-medium disabled:opacity-40 flex items-center justify-center gap-1.5 tabular-nums"
+                className="min-h-[44px] shar-pill text-sm disabled:opacity-40 flex items-center justify-center gap-1.5 font-doto"
               >
-                <Coins className="w-4 h-4 text-amber-300" />
+                <Coins className="w-4 h-4" />
                 {STAMP_COIN_COST}
               </button>
               <button
                 type="button"
                 disabled={stampBusy}
                 onClick={() => void submitSingleTileStamp("demo_paid")}
-                className="min-h-[46px] rounded-xl bg-amber-400/20 hover:bg-amber-400/30 border border-amber-400/35 text-amber-200 text-sm font-medium flex items-center justify-center tabular-nums"
+                className="min-h-[44px] shar-pill text-sm flex flex-col items-center justify-center font-doto"
               >
-                {formatGbp(STAMP_PRICE_PENCE)}
+                <span>{formatGbp(STAMP_PRICE_PENCE)}</span>
+                <span className="text-[10px] text-neutral-400 font-grotesk">
+                  {formatGbp(Math.round(STAMP_PRICE_PENCE * 0.3))} to charity
+                </span>
               </button>
             </div>
 
             <button
               type="button"
               onClick={() => setStampTargetCell(null)}
-              className="mt-2.5 w-full min-h-[40px] rounded-xl bg-white/5 hover:bg-white/10 text-xs text-slate-300"
+              className="mt-2.5 w-full min-h-[40px] text-xs text-neutral-400"
             >
               Cancel
             </button>
+          </div>
+        </div>
+      )}
+
+      {howToOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4">
+          <div className="w-full max-w-sm shar-panel rounded-2xl p-6 relative">
+            <button
+              type="button"
+              onClick={() => setHowToOpen(false)}
+              aria-label="Close"
+              className="absolute top-3 right-3 min-w-[36px] min-h-[36px] flex items-center justify-center"
+            >
+              <X className="w-5 h-5" />
+            </button>
+            <h2 className="font-doto text-xl tracking-wide">How to play</h2>
+            <div className="mt-4 space-y-2 text-sm text-neutral-200">
+              <p>Tap to break.</p>
+              <p>Reach the core.</p>
+              <p>Find secret tiles for gems.</p>
+              <p>Gems are prize tickets.</p>
+            </div>
           </div>
         </div>
       )}

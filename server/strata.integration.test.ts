@@ -53,7 +53,7 @@ describe("Shar Polish Pass 3 end-to-end verification", () => {
   let hostToken = "";
   let roundId = 0;
 
-  it("1. Health check, Shar routes, area-equalised Goldberg geometry (1,790 tiles), sound slots, and Host PIN auth", async () => {
+  it("1. Health check, Shar routes, classic Goldberg geometry (1,790 tiles), sound slots, and Host PIN auth", async () => {
     const health = await api("/api/health");
     expect(health.ok).toBe(true);
 
@@ -66,7 +66,7 @@ describe("Shar Polish Pass 3 end-to-end verification", () => {
       expect(String(r.title)).not.toContain("—");
     }
 
-    // Verify relaxed Goldberg polyhedron topology & area uniformity across all 5 shell layers
+    // Verify classic Goldberg topology (12 pentagons + hexes) across all 5 shell layers
     expect(TOTAL_SHELL_CELLS).toBe(1790);
     expect(CORE_CELL_INDEX).toBe(1790);
     let totalCells = 0;
@@ -103,14 +103,19 @@ describe("Shar Polish Pass 3 end-to-end verification", () => {
       const hAvg =
         hexagons.reduce((s, c) => s + areaOf(c.vertices, [c.nx, c.ny, c.nz]), 0) / hexagons.length;
       const ratio = pAvg / hAvg;
-      expect(ratio).toBeGreaterThan(0.8);
-      expect(ratio).toBeLessThan(1.2);
+      // Classic Goldberg pentagons are smaller than hexes; only guard against degenerates.
+      expect(ratio).toBeGreaterThan(0.45);
+      expect(ratio).toBeLessThan(1.3);
     }
     expect(totalCells).toBe(TOTAL_SHELL_CELLS);
 
     expect(SOUND_SLOT_KEYS).toContain("glass_tap");
     expect(SOUND_SLOT_KEYS).toContain("paint_dab");
-    expect(SOUND_SLOT_KEYS).toContain("shockwave_hit");
+    expect(SOUND_SLOT_KEYS).toContain("blast_hit");
+    expect(SOUND_SLOT_KEYS).toContain("sweep_activate");
+    expect(SOUND_SLOT_KEYS).toContain("secret_reveal");
+    expect(SOUND_SLOT_KEYS).toContain("gem_collected");
+    expect(SOUND_SLOT_KEYS).toContain("prize_draw");
     expect(SOUND_SLOT_KEYS).toContain("stamp_placed");
 
     const badAuth = await api("/api/strata/host/auth", {
@@ -370,13 +375,13 @@ describe("Shar Polish Pass 3 end-to-end verification", () => {
     expect(buyChisel.json.coins).toBe(40);
     expect(buyChisel.json.charityTotalPence).toBe(charityBefore + COIN_SPONSOR_MATCH_PENCE);
 
-    // Buy Surge with demo checkout (+150p)
+    // Buy Surge with demo checkout (30% of £2.99 = 90p)
     const buySurge = await api("/api/strata/workshop/buy", {
       method: "POST",
       body: JSON.stringify({ deviceId: sender, powerupId: "surge", method: "demo_paid" }),
     });
     expect(buySurge.ok).toBe(true);
-    expect(buySurge.json.charityTotalPence).toBe(charityBefore + COIN_SPONSOR_MATCH_PENCE + 150);
+    expect(buySurge.json.charityTotalPence).toBe(charityBefore + COIN_SPONSOR_MATCH_PENCE + 90);
     expect(buySurge.json.surgeRemainingMs).toBeGreaterThan(15000);
   }, 15000);
 

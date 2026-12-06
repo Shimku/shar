@@ -75,6 +75,9 @@ export const strataRounds = mysqlTable("strata_rounds", {
   simPlayerCount: int("simPlayerCount").default(20).notNull(),
   simTapRate: double("simTapRate").default(2.0).notNull(),
   simLastTickAt: bigint("simLastTickAt", { mode: "number" }).default(0).notNull(),
+  /** small | medium | full. Additive demo preset for host console. */
+  demoSize: varchar("demoSize", { length: 16 }).default("full").notNull(),
+  recentTapsJson: text("recentTapsJson"),
   totalTaps: int("totalTaps").default(0).notNull(),
   graffitiWipes: int("graffitiWipes").default(0).notNull(),
   layersBrokenCount: int("layersBrokenCount").default(0).notNull(),

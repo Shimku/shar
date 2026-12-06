@@ -25,6 +25,18 @@ import {
   type DrawBrushSize,
   type DrawStrokeItem,
 } from "@shared/strata";
+import { soundEngine } from "@/strata/soundEngine";
+import {
+  ATMOS_FRAG,
+  ATMOS_VERT,
+  SHARD_COLORS,
+  createLayerTextures,
+  createStudioEnvMap,
+  detectLiteMode,
+  disposeLayerTextures,
+  layerHeadline,
+  type LayerTextures,
+} from "@/strata/sphereLook";
 
 export interface ActiveStampInfo {
   id: number;
@@ -90,6 +102,7 @@ const PALETTE_HEX_BY_IDX: string[] = [
 const TILE_VERT = /* glsl */ `
   uniform sampler2D uTileStateTex;
   uniform float uTexWidth;
+  uniform float uTime;
 
   attribute float aLocalIndex;
   attribute vec3 aTileNormal;
@@ -99,10 +112,12 @@ const TILE_VERT = /* glsl */ `
   varying vec3 vNormalWorld;
   varying vec3 vViewDir;
   varying vec2 vLocalUv;
+  varying vec2 vMapUv;
   varying float vFaceKind;
   varying float vDamage;
   varying float vLocalImpact;
   varying float vRemotePulse;
+  varying vec3 vWorldPos;
 
   void main() {
     vec4 state = texture2D(uTileStateTex, vec2((aLocalIndex + 0.5) / uTexWidth, 0.5));
@@ -112,10 +127,12 @@ const TILE_VERT = /* glsl */ `
       vNormalWorld = vec3(0.0, 1.0, 0.0);
       vViewDir = vec3(0.0, 0.0, 1.0);
       vLocalUv = vec2(0.0);
+      vMapUv = vec2(0.0);
       vFaceKind = 0.0;
       vDamage = 0.0;
       vLocalImpact = 0.0;
       vRemotePulse = 0.0;
+      vWorldPos = vec3(0.0);
       gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
       return;
     }
@@ -124,16 +141,23 @@ const TILE_VERT = /* glsl */ `
     float pulseByte = floor(state.b * 255.0 + 0.5);
     float localImp = pulseByte >= 128.0 ? (pulseByte - 128.0) / 127.0 : 0.0;
     float remotePls = pulseByte < 128.0 ? pulseByte / 127.0 : 0.0;
+    float shiver = state.a;
 
     vLocalImpact = localImp;
     vRemotePulse = remotePls;
     vLocalUv = aLocalUv;
+    vMapUv = aLocalUv * 0.5 + 0.5;
     vFaceKind = aFaceKind;
 
-    // Subtle inward press on local tap
-    vec3 pos = position - aTileNormal * (localImp * 0.028);
+    vec3 pos = position - aTileNormal * (localImp * 0.012);
+    if (shiver > 0.01) {
+      vec3 ref = abs(aTileNormal.y) > 0.9 ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 1.0, 0.0);
+      vec3 t1 = normalize(cross(ref, aTileNormal));
+      pos += t1 * sin(uTime * 52.0 + aLocalIndex * 3.1) * shiver * 0.01;
+    }
 
     vec4 worldPos = modelMatrix * vec4(pos, 1.0);
+    vWorldPos = worldPos.xyz;
     vNormalWorld = normalize(mat3(modelMatrix) * normal);
     vViewDir = normalize(cameraPosition - worldPos.xyz);
 
@@ -145,14 +169,22 @@ const TILE_FRAG = /* glsl */ `
   uniform int uLayerType;
   uniform float uTime;
   uniform float uSurge;
+  uniform float uLite;
+  uniform sampler2D uAlbedo;
+  uniform sampler2D uNormalMap;
+  uniform sampler2D uRoughMap;
+  uniform samplerCube uEnvMap;
+  uniform vec3 uPulseColor;
 
   varying vec3 vNormalWorld;
   varying vec3 vViewDir;
   varying vec2 vLocalUv;
+  varying vec2 vMapUv;
   varying float vFaceKind;
   varying float vDamage;
   varying float vLocalImpact;
   varying float vRemotePulse;
+  varying vec3 vWorldPos;
 
   float hash21(vec2 p) {
     p = fract(p * vec2(123.34, 456.21));
@@ -175,100 +207,95 @@ const TILE_FRAG = /* glsl */ `
     return clamp(mask * reach * (0.5 + dmg * 0.85), 0.0, 1.0);
   }
 
+  vec3 perturbNormal(vec3 N, vec3 V, vec2 uv) {
+    vec3 mapN = texture2D(uNormalMap, uv).xyz * 2.0 - 1.0;
+    mapN.xy *= 0.55;
+    vec3 q0 = dFdx(vWorldPos);
+    vec3 q1 = dFdy(vWorldPos);
+    vec2 st0 = dFdx(uv);
+    vec2 st1 = dFdy(uv);
+    vec3 T = normalize(q0 * st1.t - q1 * st0.t);
+    vec3 B = -normalize(cross(N, T));
+    mat3 TBN = mat3(T, B, N);
+    return normalize(TBN * mapN);
+  }
+
   void main() {
     vec3 N = normalize(vNormalWorld);
     vec3 V = normalize(vViewDir);
-    vec3 L1 = normalize(vec3(0.55, 0.82, 0.68));
-    vec3 L2 = normalize(vec3(-0.72, -0.32, -0.45));
-    vec3 L3 = normalize(vec3(0.0, -0.9, 0.35));
+    vec2 uv = clamp(vMapUv, 0.001, 0.999);
+    if (uLite < 0.5) {
+      N = perturbNormal(N, V, uv);
+    }
 
-    float NdotL1 = max(dot(N, L1), 0.0);
-    float NdotL2 = max(dot(N, L2), 0.0);
-    float NdotL3 = max(dot(N, L3), 0.0);
-    float fresnel = pow(1.0 - max(dot(N, V), 0.0), 2.5);
+    vec3 albedo = texture2D(uAlbedo, uv).rgb;
+    float rough = texture2D(uRoughMap, uv).r;
+    float metal = uLayerType == 3 ? 0.92 : (uLayerType == 5 ? 0.85 : 0.0);
+    float fresnel = pow(1.0 - max(dot(N, V), 0.0), 2.4);
+    vec3 R = reflect(-V, N);
+    vec3 env = textureCube(uEnvMap, R).rgb;
+    vec3 F0 = mix(vec3(0.04), albedo, metal);
+    vec3 specCol = mix(F0, env, 1.0 - rough);
+
+    vec3 L1 = normalize(vec3(0.48, 0.86, 0.42));
+    vec3 L2 = normalize(vec3(-0.72, 0.18, -0.52));
+    float ndl1 = max(dot(N, L1), 0.0);
+    float ndl2 = max(dot(N, L2), 0.0);
     vec3 H1 = normalize(L1 + V);
+    float spec = pow(max(dot(N, H1), 0.0), mix(12.0, 96.0, 1.0 - rough));
 
-    vec3 baseCol = vec3(0.6);
-    vec3 crackCol = vec3(0.06);
+    vec3 diffuse = albedo * (0.22 + ndl1 * 0.72 + ndl2 * 0.22);
+    vec3 lit = diffuse * (1.0 - metal) + specCol * (0.22 + spec * mix(0.35, 1.4, 1.0 - rough));
+    lit += env * fresnel * mix(0.18, 0.7, 1.0 - rough);
+
+    vec3 crackCol = vec3(0.08);
     vec3 emissive = vec3(0.0);
-    vec3 pulseTint = vec3(0.75, 0.92, 1.0);
-    float spec = 0.0;
+    float alpha = 1.0;
 
     if (uLayerType == 0) {
-      // Frosted sea-glass ceramic (opaque, smooth faceted shell)
-      float frost = hash21(floor(vLocalUv * 24.0)) * 0.04;
-      baseCol = vec3(0.42, 0.78, 0.90) + frost;
-      emissive = vec3(0.14, 0.42, 0.56) * fresnel * 0.8;
-      spec = pow(max(dot(N, H1), 0.0), 68.0) * 0.68;
-      crackCol = vec3(0.92, 0.99, 1.0);
-      pulseTint = vec3(0.68, 0.96, 1.0);
+      crackCol = vec3(0.85, 0.98, 0.96);
+      emissive = vec3(0.08, 0.28, 0.26) * fresnel;
+      alpha = mix(0.38, 0.82, fresnel);
+      if (uLite > 0.5) alpha = mix(0.62, 0.9, fresnel);
     } else if (uLayerType == 1) {
-      // Ice: solid glacial blue-white
-      baseCol = vec3(0.78, 0.88, 0.96);
-      float internalCrack = crackPattern(vLocalUv * 1.1 + vec2(0.14, -0.1), 0.32) * 0.2;
-      baseCol = mix(baseCol, vec3(0.52, 0.74, 0.94), internalCrack);
-      emissive = vec3(0.24, 0.46, 0.72) * fresnel * 0.45;
-      spec = pow(max(dot(N, H1), 0.0), 46.0) * 0.5;
-      crackCol = vec3(0.32, 0.56, 0.82);
-      pulseTint = vec3(0.82, 0.95, 1.0);
+      crackCol = vec3(0.35, 0.55, 0.78);
+      emissive = vec3(0.16, 0.32, 0.48) * fresnel * 0.45;
+      alpha = mix(0.55, 0.92, fresnel);
+      if (uLite > 0.5) alpha = mix(0.72, 0.94, fresnel);
     } else if (uLayerType == 2) {
-      // Stone: matte limestone
-      float grain = hash21(floor(vLocalUv * 26.0)) * 0.08 - 0.04;
-      baseCol = vec3(0.58, 0.54, 0.49) + grain;
-      spec = pow(max(dot(N, H1), 0.0), 10.0) * 0.08;
-      crackCol = vec3(0.14, 0.12, 0.10);
-      pulseTint = vec3(0.88, 0.86, 0.82);
+      crackCol = vec3(0.18, 0.1, 0.06);
     } else if (uLayerType == 3) {
-      // Metal: brushed slate steel
-      float brush = sin(vLocalUv.x * 58.0 + vLocalUv.y * 8.0) * 0.032;
-      baseCol = vec3(0.35, 0.40, 0.47) + brush;
-      spec = pow(max(dot(N, H1), 0.0), 84.0) * 1.0;
-      emissive = vec3(0.28, 0.40, 0.56) * fresnel * 0.4;
-      crackCol = vec3(0.08, 0.10, 0.14);
-      pulseTint = vec3(0.68, 0.84, 1.0);
+      crackCol = vec3(0.12, 0.07, 0.04);
+      emissive = vec3(0.18, 0.08, 0.03) * fresnel * 0.25;
     } else {
-      // Crystal: faceted amethyst-violet
-      baseCol = vec3(0.42, 0.19, 0.76);
-      float pulse = 0.86 + 0.14 * sin(uTime * 2.0);
-      emissive = vec3(0.46, 0.20, 0.86) * (0.22 + fresnel * 0.62) * pulse;
-      spec = pow(max(dot(N, H1), 0.0), 58.0) * 0.8;
-      crackCol = vec3(0.94, 0.80, 1.0);
-      pulseTint = vec3(0.88, 0.72, 1.0);
+      float pulse = 0.86 + 0.14 * sin(uTime * 2.1);
+      emissive = vec3(0.42, 0.16, 0.72) * (0.2 + fresnel * 0.7) * pulse;
+      crackCol = vec3(0.94, 0.82, 1.0);
+      alpha = mix(0.78, 0.96, fresnel);
     }
 
-    // Hairline bevel seam & recessed interior sidewall shading (visible at edges of holes)
     float shadeMult = 1.0;
     if (vFaceKind > 0.75) {
-      shadeMult = 0.44;
-      spec *= 0.22;
-      emissive *= 0.28;
+      shadeMult = 0.38;
+      spec *= 0.15;
+      emissive *= 0.22;
+      alpha = max(alpha, 0.92);
     } else if (vFaceKind > 0.25) {
-      shadeMult = 0.88;
-      spec *= 1.08;
+      shadeMult = 0.82;
     }
 
-    vec3 lit = (baseCol * (0.32 + NdotL1 * 0.68 + NdotL2 * 0.20 + NdotL3 * 0.10) + vec3(spec) + emissive) * shadeMult;
+    lit = lit * shadeMult + emissive;
 
     if (vFaceKind < 0.25) {
       float crack = crackPattern(vLocalUv, vDamage);
-      if (crack > 0.01) {
-        lit = mix(lit, crackCol, crack * 0.9);
-      }
+      if (crack > 0.01) lit = mix(lit, crackCol, crack * 0.88);
     }
 
-    if (vLocalImpact > 0.01) {
-      lit += vec3(0.32, 0.40, 0.48) * vLocalImpact;
-    }
+    if (vLocalImpact > 0.01) lit += vec3(0.28, 0.34, 0.38) * vLocalImpact;
+    if (vRemotePulse > 0.01) lit += uPulseColor * vRemotePulse * (0.4 + fresnel * 0.45);
+    if (uSurge > 0.01) lit += vec3(0.95, 0.32, 0.28) * fresnel * 0.32 * uSurge;
 
-    if (vRemotePulse > 0.01) {
-      lit += pulseTint * vRemotePulse * (0.34 + fresnel * 0.40);
-    }
-
-    if (uSurge > 0.01) {
-      lit += vec3(0.95, 0.78, 0.35) * fresnel * 0.36 * uSurge;
-    }
-
-    gl_FragColor = vec4(lit, 1.0);
+    gl_FragColor = vec4(lit, alpha);
   }
 `;
 
@@ -328,6 +355,8 @@ const CORE_FRAG = /* glsl */ `
   uniform float uTime;
   uniform float uReveal;
   uniform float uDamage;
+  uniform sampler2D uAlbedo;
+  uniform samplerCube uEnvMap;
   varying vec3 vNormal;
   varying vec3 vViewDir;
   varying vec3 vPos;
@@ -337,15 +366,20 @@ const CORE_FRAG = /* glsl */ `
     vec3 V = normalize(vViewDir);
     float fresnel = pow(1.0 - max(dot(N, V), 0.0), 2.0);
     float pulse = 0.88 + 0.12 * sin(uTime * (2.2 + uReveal * 8.0));
+    vec3 R = reflect(-V, N);
+    vec3 env = textureCube(uEnvMap, R).rgb;
+    vec2 uv = vec2(0.5 + 0.5 * atan(vPos.z, vPos.x) / 3.14159, 0.5 - vPos.y * 0.35);
+    vec3 tex = texture2D(uAlbedo, uv).rgb;
 
-    vec3 innerGold = vec3(1.0, 0.86, 0.42);
-    vec3 deepAmber = vec3(0.94, 0.52, 0.08);
-    vec3 col = mix(innerGold, deepAmber, fresnel * 0.7) * pulse;
+    vec3 innerGold = tex * vec3(1.08, 0.92, 0.55);
+    vec3 deepAmber = vec3(0.94, 0.48, 0.06);
+    vec3 col = mix(innerGold, deepAmber, fresnel * 0.55) * pulse;
+    col += env * fresnel * 0.55;
 
     float crackLine = abs(sin(vPos.x * 11.0 + vPos.y * 9.0) * sin(vPos.z * 11.0 - vPos.y * 7.0));
     float crackMask = smoothstep(0.14, 0.02, crackLine) * clamp(uDamage + uReveal * 1.4, 0.0, 1.0);
     col = mix(col, vec3(1.0, 0.99, 0.92) * 1.6, crackMask);
-    col += vec3(1.0, 0.95, 0.78) * uReveal * 1.3;
+    col += vec3(1.0, 0.92, 0.55) * uReveal * 1.3;
 
     gl_FragColor = vec4(col, 1.0);
   }
@@ -400,10 +434,11 @@ function buildGoldbergLayerGeometry(layerIndex: number): {
   const layer = SHELL_LAYERS[layerIndex];
   const cells = getGoldbergLayerCells(layerIndex);
   const R = layer.radius;
-  // Almost flush faceted shell with hairline bevel; thickness visible at hole edges
-  const seamR = R - 0.0035;
-  const innerR = Math.max(0.45, R - 0.21);
-  const bevelInset = 0.014;
+  // Thin shell: ~1.5% of radius. Depth only shows at hole edges.
+  const thickness = R * 0.015;
+  const seamR = R - Math.min(0.0032, thickness * 0.18);
+  const innerR = R - thickness;
+  const bevelInset = 0.01;
 
   const positions: number[] = [];
   const normals: number[] = [];
@@ -727,6 +762,8 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
   ) {
     const containerRef = useRef<HTMLDivElement | null>(null);
     const [bgLayerIdx, setBgLayerIdx] = useState(0);
+    const [headline, setHeadline] = useState<string | null>(ALL_LAYERS[0].name.toUpperCase());
+    const headlineTimer = useRef<number | null>(null);
 
     const propsRef = useRef({
       interactionMode,
@@ -804,7 +841,7 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
       const initW = Math.max(1, container.clientWidth);
       const initH = Math.max(1, container.clientHeight);
       const scene = new THREE.Scene();
-      const camera = new THREE.PerspectiveCamera(FOV_DEG, initW / initH, 0.1, 80);
+      const camera = new THREE.PerspectiveCamera(FOV_DEG, initW / initH, 0.1, 90);
 
       let defaultDist = computeDefaultDistForSize(initW, initH);
       let cameraDist = defaultDist;
@@ -812,17 +849,54 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
       let resettingCamera = false;
       camera.position.set(0, 0, cameraDist);
 
+      const lite = detectLiteMode(propsRef.current.reducedMotion);
       const renderer = new THREE.WebGLRenderer({
-        antialias: true,
+        antialias: !lite,
         alpha: true,
         powerPreference: "high-performance",
       });
-      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, lite ? 1 : 1.75));
       renderer.setSize(initW, initH);
       renderer.setClearColor(0x000000, 0);
       renderer.outputColorSpace = THREE.SRGBColorSpace;
+      renderer.toneMapping = THREE.ACESFilmicToneMapping;
+      renderer.toneMappingExposure = 1.08;
       container.innerHTML = "";
       container.appendChild(renderer.domElement);
+
+      const envMap = createStudioEnvMap();
+      scene.environment = envMap;
+
+      const hemi = new THREE.HemisphereLight(0xc8e8ff, 0x1a120c, 0.55);
+      scene.add(hemi);
+      const keyLight = new THREE.DirectionalLight(0xfff4e5, 1.35);
+      keyLight.position.set(3.4, 5.2, 2.8);
+      scene.add(keyLight);
+      const fillLight = new THREE.DirectionalLight(0x8ec9ff, 0.35);
+      fillLight.position.set(-4.2, 1.2, -2.4);
+      scene.add(fillLight);
+      const rimLight = new THREE.DirectionalLight(0xffe0c0, 0.45);
+      rimLight.position.set(-1.2, -2.4, 4.0);
+      scene.add(rimLight);
+
+      const atmosGeo = new THREE.SphereGeometry(28, lite ? 16 : 32, lite ? 12 : 24);
+      const atmosMat = new THREE.ShaderMaterial({
+        vertexShader: ATMOS_VERT,
+        fragmentShader: ATMOS_FRAG,
+        side: THREE.BackSide,
+        depthWrite: false,
+        uniforms: {
+          uCenter: { value: new THREE.Color(SHELL_LAYERS[0].floorGlowHex) },
+          uEdge: { value: new THREE.Color(SHELL_LAYERS[0].bgEdge) },
+          uAccent: { value: new THREE.Color(SHELL_LAYERS[0].accentHex) },
+          uTime: { value: 0 },
+        },
+      });
+      const atmosMesh = new THREE.Mesh(atmosGeo, atmosMat);
+      scene.add(atmosMesh);
+      const targetAtmosCenter = new THREE.Color(SHELL_LAYERS[0].floorGlowHex);
+      const targetAtmosEdge = new THREE.Color(SHELL_LAYERS[0].bgEdge);
+      const targetAtmosAccent = new THREE.Color(SHELL_LAYERS[0].accentHex);
 
       const sphereGroup = new THREE.Group();
       scene.add(sphereGroup);
@@ -849,7 +923,7 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
       const targetFloorColor = new THREE.Color(SHELL_LAYERS[0].floorGlowHex);
 
       // Faint drifting dust motes
-      const DUST_COUNT = 72;
+      const DUST_COUNT = lite ? 48 : 110;
       const dustPositions = new Float32Array(DUST_COUNT * 3);
       const dustSeeds = new Float32Array(DUST_COUNT * 3);
       for (let i = 0; i < DUST_COUNT; i++) {
@@ -895,6 +969,8 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
         damageVals: Float32Array;
         localImpacts: Float32Array;
         remotePulses: Float32Array;
+        shivers: Float32Array;
+        textures: LayerTextures;
       }
 
       const layerVisuals: LayerVisual[] = [];
@@ -921,11 +997,13 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
         stateTex.generateMipmaps = false;
         stateTex.needsUpdate = true;
 
+        const textures = createLayerTextures(layer.key, lite);
+        const translucent = layer.key === "glass" || layer.key === "ice" || layer.key === "crystal";
         const mat = new THREE.ShaderMaterial({
           vertexShader: TILE_VERT,
           fragmentShader: TILE_FRAG,
-          transparent: false,
-          depthWrite: true,
+          transparent: translucent,
+          depthWrite: !translucent || layer.key === "crystal",
           side: THREE.FrontSide,
           uniforms: {
             uTileStateTex: { value: stateTex },
@@ -933,12 +1011,19 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
             uLayerType: { value: layer.index },
             uTime: { value: 0 },
             uSurge: { value: 0 },
+            uLite: { value: lite ? 1 : 0 },
+            uAlbedo: { value: textures.map },
+            uNormalMap: { value: textures.normalMap },
+            uRoughMap: { value: textures.roughnessMap },
+            uEnvMap: { value: envMap },
+            uPulseColor: { value: new THREE.Color(layer.accentHex) },
           },
         });
 
         const mesh = new THREE.Mesh(geometry, mat);
         mesh.userData.layerIndex = layer.index;
         mesh.frustumCulled = false;
+        mesh.renderOrder = 10 - layer.index;
         sphereGroup.add(mesh);
         shellMeshes.push(mesh);
 
@@ -955,6 +1040,8 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
           damageVals: new Float32Array(layer.cellCount),
           localImpacts: new Float32Array(layer.cellCount),
           remotePulses: new Float32Array(layer.cellCount),
+          shivers: new Float32Array(layer.cellCount),
+          textures,
         });
       }
 
@@ -1052,8 +1139,8 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
         }
       >();
 
-      // Glowing Core mesh + halo
-      const coreGeo = new THREE.IcosahedronGeometry(CORE_LAYER.radius, 3);
+      const coreTex = createLayerTextures("core", lite);
+      const coreGeo = new THREE.IcosahedronGeometry(CORE_LAYER.radius, lite ? 2 : 4);
       const coreMat = new THREE.ShaderMaterial({
         vertexShader: CORE_VERT,
         fragmentShader: CORE_FRAG,
@@ -1061,9 +1148,12 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
           uTime: { value: 0 },
           uReveal: { value: 0 },
           uDamage: { value: 0 },
+          uAlbedo: { value: coreTex.map },
+          uEnvMap: { value: envMap },
         },
       });
       const coreMesh = new THREE.Mesh(coreGeo, coreMat);
+      coreMesh.renderOrder = 0;
       sphereGroup.add(coreMesh);
 
       const glowTex = createSoftRadialTexture(
@@ -1159,14 +1249,7 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
         const layer = SHELL_LAYERS[layerIndex] ?? SHELL_LAYERS[0];
         const count = countOverride ?? (layerIndex === 0 ? 10 : layerIndex === 3 ? 11 : 8);
 
-        const baseColors: Record<number, number[]> = {
-          0: [0xa5f3fc, 0xe0f2fe, 0x38bdf8],
-          1: [0xf0f9ff, 0xbae6fd, 0xffffff],
-          2: [0xa8a29e, 0x78716c, 0xd6d3d1],
-          3: [0xfbbf24, 0xfef3c7, 0x94a3b8],
-          4: [0xc084fc, 0x8b5cf6, 0xf5d0fe],
-        };
-        const palette = baseColors[layerIndex] ?? baseColors[0];
+        const palette = SHARD_COLORS[layerIndex] ?? SHARD_COLORS[0];
 
         for (let k = 0; k < count; k++) {
           const p = particles[nextParticleCursor];
@@ -1216,7 +1299,10 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
         } else {
           vis.stateData[off + 2] = 0;
         }
-        vis.stateData[off + 3] = 0;
+        vis.stateData[off + 3] = Math.max(
+          0,
+          Math.min(255, Math.round(vis.shivers[localIdx] * 255))
+        );
       };
 
       const prevHp = new Uint8Array(TOTAL_SHELL_CELLS);
@@ -1425,6 +1511,9 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
           setBgLayerIdx((prev) => (prev === clampedLayer ? prev : clampedLayer));
           const themeLayer = ALL_LAYERS[clampedLayer] ?? CORE_LAYER;
           targetFloorColor.set(themeLayer.floorGlowHex);
+          targetAtmosCenter.set(themeLayer.floorGlowHex);
+          targetAtmosEdge.set(themeLayer.bgEdge);
+          targetAtmosAccent.set(themeLayer.accentHex);
 
           coreMat.uniforms.uDamage.value =
             coreMaxHp > 0 ? Math.max(0, Math.min(1, 1 - coreHp / coreMaxHp)) : 0;
@@ -1617,6 +1706,8 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
       let movedDist = 0;
       let isRotating = false;
       let isDrawing = false;
+      let isSweeping = false;
+      let lastSweepCell = -1;
       let prevPinchDist = 0;
       let prevPinchCenterX = 0;
       let prevPinchCenterY = 0;
@@ -1874,6 +1965,18 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
         const mode = propsRef.current.interactionMode;
         const rotLocked = propsRef.current.rotateLock;
 
+        if (mode === "play" && propsRef.current.armedTool === "chisel" && !isRightOrShiftRotate) {
+          isSweeping = true;
+          isRotating = false;
+          isDrawing = false;
+          velRotX = 0;
+          velRotY = 0;
+          const hitCell = pickPlayCellAtClientPoint(e.clientX, e.clientY);
+          lastSweepCell = hitCell ?? -1;
+          if (hitCell !== null) propsRef.current.onCellTap?.(hitCell);
+          return;
+        }
+
         // Draw mode: 1-finger or left-drag draws unless Rotate lock or Right/Shift drag
         if (mode === "draw" && !rotLocked && !isRightOrShiftRotate) {
           const hit = pickExposedTileAtClientPoint(e.clientX, e.clientY);
@@ -1940,6 +2043,15 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
           return;
         }
 
+        if (isSweeping) {
+          const hitCell = pickPlayCellAtClientPoint(e.clientX, e.clientY);
+          if (hitCell !== null && hitCell !== lastSweepCell) {
+            lastSweepCell = hitCell;
+            propsRef.current.onCellTap?.(hitCell);
+          }
+          return;
+        }
+
         // Freehand brush / eraser dragging
         if (isDrawing) {
           const segDist = Math.hypot(e.clientX - lastDrawClientX, e.clientY - lastDrawClientY);
@@ -1991,6 +2103,12 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
           return;
         }
 
+        if (isSweeping) {
+          isSweeping = false;
+          lastSweepCell = -1;
+          return;
+        }
+
         if (wasSingle && isRotating) {
           isRotating = false;
           const nowMs = performance.now();
@@ -2004,6 +2122,23 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
                 return;
               }
             } else if (mode === "play") {
+              const exposed = pickExposedTileAtClientPoint(e.clientX, e.clientY);
+              if (exposed) {
+                if (exposed.layerIndex === activeLayerIdx) {
+                  propsRef.current.onCellTap?.(exposed.cellIndex);
+                } else {
+                  const vis = layerVisuals[exposed.layerIndex];
+                  const local =
+                    exposed.cellIndex - SHELL_LAYERS[exposed.layerIndex].startIndex;
+                  if (vis && local >= 0 && local < vis.shivers.length) {
+                    vis.shivers[local] = 1;
+                    writeTileTexel(vis, local);
+                    vis.stateTex.needsUpdate = true;
+                  }
+                  soundEngine.playUiEvent("locked_tap");
+                }
+                return;
+              }
               const hitCell = pickPlayCellAtClientPoint(e.clientX, e.clientY);
               if (hitCell !== null) {
                 propsRef.current.onCellTap?.(hitCell);
@@ -2085,6 +2220,10 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
         floorGlowMat.color.lerp(targetFloorColor, Math.min(1, dt * 1.8));
         dustMat.color.lerp(targetFloorColor, Math.min(1, dt * 1.8));
         floorGlowMat.opacity = isReduced ? 0.28 : 0.26 + Math.sin(tSec * 1.1) * 0.05;
+        atmosMat.uniforms.uTime.value = tSec;
+        (atmosMat.uniforms.uCenter.value as THREE.Color).lerp(targetAtmosCenter, Math.min(1, dt * 1.4));
+        (atmosMat.uniforms.uEdge.value as THREE.Color).lerp(targetAtmosEdge, Math.min(1, dt * 1.4));
+        (atmosMat.uniforms.uAccent.value as THREE.Color).lerp(targetAtmosAccent, Math.min(1, dt * 1.4));
 
         if (!isReduced) {
           for (let i = 0; i < DUST_COUNT; i++) {
@@ -2114,6 +2253,12 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
             if (vis.remotePulses[i] > 0) {
               vis.remotePulses[i] = Math.max(0, vis.remotePulses[i] - dt * 1.8);
               if (vis.remotePulses[i] < 0.004) vis.remotePulses[i] = 0;
+              writeTileTexel(vis, i);
+              texDirty = true;
+            }
+            if (vis.shivers[i] > 0) {
+              vis.shivers[i] = Math.max(0, vis.shivers[i] - dt * 4.2);
+              if (vis.shivers[i] < 0.004) vis.shivers[i] = 0;
               writeTileTexel(vis, i);
               texDirty = true;
             }
@@ -2147,8 +2292,8 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
             aimRingMesh.position.copy(aimNormal).multiplyScalar(layer.radius + 0.035);
             aimRingMesh.quaternion.setFromUnitVectors(upZ, aimNormal);
             const pulse = 1 + Math.sin(tSec * 6.0) * 0.08;
-            aimRingMesh.scale.setScalar((armed === "shockwave" ? 2.15 : 1.05) * pulse);
-            aimRingMat.color.setHex(armed === "shockwave" ? 0xf59e0b : 0x38bdf8);
+            aimRingMesh.scale.setScalar((armed === "shockwave" ? 2.85 : 1.05) * pulse);
+            aimRingMat.color.setHex(armed === "shockwave" ? 0xd71921 : 0xffffff);
             aimRingMesh.visible = true;
           } else {
             aimRingMesh.visible = false;
@@ -2322,10 +2467,25 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
           v.mesh.geometry.dispose();
           v.material.dispose();
           v.stateTex.dispose();
+          disposeLayerTextures(v.textures);
         }
+        disposeLayerTextures(coreTex);
+        envMap.dispose();
+        atmosGeo.dispose();
+        atmosMat.dispose();
         renderer.dispose();
       };
     }, []);
+
+    useEffect(() => {
+      const name = layerHeadline((ALL_LAYERS[bgLayerIdx] ?? CORE_LAYER).name);
+      setHeadline(name);
+      if (headlineTimer.current) window.clearTimeout(headlineTimer.current);
+      headlineTimer.current = window.setTimeout(() => setHeadline(null), 1500);
+      return () => {
+        if (headlineTimer.current) window.clearTimeout(headlineTimer.current);
+      };
+    }, [bgLayerIdx]);
 
     return (
       <div className={`relative w-full h-full select-none overflow-hidden ${className}`}>
@@ -2354,6 +2514,25 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
           }}
         />
         <div ref={containerRef} className="relative z-10 w-full h-full" />
+        {headline ? (
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center"
+          >
+            <p
+              style={{
+                fontFamily: '"Doto", "Space Grotesk", sans-serif',
+                fontSize: screenMode ? "4.2rem" : "2.4rem",
+                letterSpacing: "0.18em",
+                fontWeight: 600,
+                color: "#ffffff",
+                margin: 0,
+              }}
+            >
+              {headline}
+            </p>
+          </div>
+        ) : null}
       </div>
     );
   }
