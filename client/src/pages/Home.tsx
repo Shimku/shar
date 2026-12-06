@@ -5,6 +5,7 @@ import {
   CORE_CELL_INDEX,
   CORE_LAYER,
   INK_TANK_MAX,
+  PLAYER_POLL_MS,
   INK_TANK_REFILL_INTERVAL_MS,
   MAX_TAPS_PER_SECOND,
   SHELL_LAYERS,
@@ -58,6 +59,7 @@ import {
   type QueuedTap,
   type SharPrefs,
 } from "@/strata/clientApi";
+import { startSyncLoop } from "@/strata/syncLoop";
 import { WorkshopSheet } from "@/strata/WorkshopSheet";
 import { GraffitiDrawer, type PreparedStamp } from "@/strata/GraffitiDrawer";
 import {
@@ -453,9 +455,33 @@ export default function Home() {
     [offlinePractice, prefs.hapticsEnabled, pushToast, rebuildStrokesByCell, refreshLayerRemaining]
   );
 
+  const seenRemoteTapsRef = useRef<Set<string>>(new Set());
+
+  const applyRecentTaps = useCallback(
+    (taps: { cellIndex: number; deviceId: string; ts: number }[] | undefined) => {
+      if (!Array.isArray(taps) || taps.length === 0) return;
+      const now = Date.now();
+      for (const tap of taps) {
+        if (tap.deviceId === deviceId) continue;
+        if (now - tap.ts > 2500) continue;
+        const key = `${tap.deviceId}:${tap.ts}:${tap.cellIndex}`;
+        if (seenRemoteTapsRef.current.has(key)) continue;
+        seenRemoteTapsRef.current.add(key);
+        if (tap.cellIndex >= 0 && tap.cellIndex < TOTAL_SHELL_CELLS) {
+          const layer = getLayerForCell(tap.cellIndex);
+          sphereRef.current?.triggerTapImpact(tap.cellIndex, layer.index);
+        }
+      }
+      if (seenRemoteTapsRef.current.size > 80) {
+        seenRemoteTapsRef.current = new Set(Array.from(seenRemoteTapsRef.current).slice(-40));
+      }
+    },
+    [deviceId]
+  );
+
   // Flush queued batches (idempotent, persisted in localStorage)
   const flushQueue = useCallback(async () => {
-    if (flushingRef.current) return;
+    if (flushingRef.current) return false;
 
     if (
       stagedTapsRef.current.length > 0 ||
@@ -473,7 +499,7 @@ export default function Home() {
       savePendingBatches(pendingBatchesRef.current);
     }
 
-    if (pendingBatchesRef.current.length === 0) return;
+    if (pendingBatchesRef.current.length === 0) return false;
     flushingRef.current = true;
 
     try {
@@ -506,8 +532,10 @@ export default function Home() {
         setOfflinePractice(false);
 
         applyServerState(data);
+        applyRecentTaps(data.recentTaps);
       }
-    } catch {
+      return true;
+    } catch (err) {
       const now = Date.now();
       if (offlineSinceRef.current === null) offlineSinceRef.current = now;
       setReconnecting(true);
@@ -515,27 +543,27 @@ export default function Home() {
         setOfflinePractice(true);
       }
       backoffMsRef.current = Math.min(8000, backoffMsRef.current * 1.5);
+      throw err;
     } finally {
       flushingRef.current = false;
     }
-  }, [applyServerState, deviceId, nickname]);
+  }, [applyRecentTaps, applyServerState, deviceId, nickname]);
 
-  // 700ms batch flush loop
+  // 400ms poll: batch taps when pending, otherwise GET state. Never overlaps.
   useEffect(() => {
-    const id = window.setInterval(() => {
-      void flushQueue();
-    }, 700);
-    return () => window.clearInterval(id);
-  }, [flushQueue]);
-
-  // ~1s HTTP polling loop with exponential backoff + jitter
-  useEffect(() => {
-    let cancelled = false;
-    let timerId: number | null = null;
-
-    const poll = async () => {
-      if (cancelled) return;
-      try {
+    return startSyncLoop({
+      intervalMs: PLAYER_POLL_MS,
+      pauseWhenHidden: true,
+      tick: async () => {
+        const hadWork =
+          stagedTapsRef.current.length > 0 ||
+          stagedStrokesRef.current.length > 0 ||
+          stagedEraseOpsRef.current.length > 0 ||
+          pendingBatchesRef.current.length > 0;
+        if (hadWork) {
+          await flushQueue();
+          return;
+        }
         const params = new URLSearchParams({ deviceId, nickname });
         if (roundRef.current.id > 0) {
           params.set("roundId", String(roundRef.current.id));
@@ -546,45 +574,40 @@ export default function Home() {
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
-        if (cancelled) return;
 
         offlineSinceRef.current = null;
         backoffMsRef.current = 1000;
-        setReconnecting(false);
         if (offlinePractice) {
           setOfflinePractice(false);
           pushToast("Reconnected");
         }
         applyServerState(data);
-        if (pendingBatchesRef.current.length > 0) {
-          void flushQueue();
+        applyRecentTaps(data.recentTaps);
+      },
+      onStatus: (status) => {
+        setReconnecting(status === "reconnecting");
+        if (status === "reconnecting") {
+          const now = Date.now();
+          if (offlineSinceRef.current === null) offlineSinceRef.current = now;
+          if (now - offlineSinceRef.current >= 10_000 && !offlinePractice) {
+            setOfflinePractice(true);
+            practiceHpRef.current = new Uint8Array(cellHpRef.current);
+            practiceCoreHpRef.current = Math.max(10, roundRef.current.coreHp || 60);
+          }
+        } else {
+          offlineSinceRef.current = null;
         }
-      } catch {
-        if (cancelled) return;
-        const now = Date.now();
-        if (offlineSinceRef.current === null) offlineSinceRef.current = now;
-        setReconnecting(true);
-        if (now - offlineSinceRef.current >= 10_000 && !offlinePractice) {
-          setOfflinePractice(true);
-          practiceHpRef.current = new Uint8Array(cellHpRef.current);
-          practiceCoreHpRef.current = Math.max(10, roundRef.current.coreHp || 60);
-        }
-        backoffMsRef.current = Math.min(8000, Math.round(backoffMsRef.current * 1.5));
-      }
-
-      if (!cancelled) {
-        const jitter = Math.floor(Math.random() * 250);
-        const delay = offlineSinceRef.current ? backoffMsRef.current + jitter : 1000 + jitter;
-        timerId = window.setTimeout(poll, delay);
-      }
-    };
-
-    void poll();
-    return () => {
-      cancelled = true;
-      if (timerId) window.clearTimeout(timerId);
-    };
-  }, [applyServerState, deviceId, flushQueue, nickname, offlinePractice, pushToast]);
+      },
+    });
+  }, [
+    applyRecentTaps,
+    applyServerState,
+    deviceId,
+    flushQueue,
+    nickname,
+    offlinePractice,
+    pushToast,
+  ]);
 
   // Combo decay timer
   useEffect(() => {
