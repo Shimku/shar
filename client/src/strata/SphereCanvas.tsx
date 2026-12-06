@@ -70,6 +70,9 @@ export interface SphereCanvasHandle {
   triggerCoreReveal: () => void;
   resetCamera: () => void;
   getFrontVisibleCell: (layerIndex: number) => number | null;
+  pickPlayCellAt: (clientX: number, clientY: number) => number | null;
+  nudgeRotation: (dxPx: number, dyPx: number) => void;
+  setHandRotateActive: (active: boolean) => void;
 }
 
 export interface SphereCanvasProps {
@@ -819,6 +822,9 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
       triggerCoreReveal: () => apiRef.current?.triggerCoreReveal(),
       resetCamera: () => apiRef.current?.resetCamera(),
       getFrontVisibleCell: (layerIndex) => apiRef.current?.getFrontVisibleCell(layerIndex) ?? null,
+      pickPlayCellAt: (clientX, clientY) => apiRef.current?.pickPlayCellAt(clientX, clientY) ?? null,
+      nudgeRotation: (dxPx, dyPx) => apiRef.current?.nudgeRotation(dxPx, dyPx),
+      setHandRotateActive: (active) => apiRef.current?.setHandRotateActive(active),
     }));
 
     useEffect(() => {
@@ -1735,6 +1741,27 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
           }
           return bestDot > 0.08 ? bestGlobal : null;
         },
+
+        pickPlayCellAt(clientX: number, clientY: number) {
+          return pickPlayCellAtClientPoint(clientX, clientY);
+        },
+
+        nudgeRotation(dxPx: number, dyPx: number) {
+          resettingCamera = false;
+          const zoomFactor = Math.max(0.42, Math.min(1.1, cameraDist / defaultDist));
+          sphereGroup.rotation.y += dxPx * 0.0072 * zoomFactor;
+          sphereGroup.rotation.x = Math.max(
+            -1.48,
+            Math.min(1.48, sphereGroup.rotation.x + dyPx * 0.0072 * zoomFactor)
+          );
+          velRotY = dxPx * 0.0056 * zoomFactor;
+          velRotX = dyPx * 0.0056 * zoomFactor;
+        },
+
+        setHandRotateActive(active: boolean) {
+          handRotateActive = active;
+          if (active) resettingCamera = false;
+        },
       };
 
       // =========================================================================
@@ -1756,6 +1783,7 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
       let prevPinchCenterY = 0;
       let velRotX = 0;
       let velRotY = 0;
+      let handRotateActive = false;
       let lastEmptyTapTime = 0;
       let lastEmptyTapX = 0;
       let lastEmptyTapY = 0;
@@ -2425,7 +2453,7 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
             resettingCamera = false;
           }
         } else if (!isRotating && !isDrawing && !isSweeping && !drawLocksRotation) {
-          if (propsRef.current.screenMode && !isReduced) {
+          if (propsRef.current.screenMode && !isReduced && !handRotateActive) {
             sphereGroup.rotation.y += 0.15 * dt;
           }
           if (Math.abs(velRotY) > 0.0001 || Math.abs(velRotX) > 0.0001) {
