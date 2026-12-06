@@ -29,6 +29,13 @@
       "when": 1796566853475,
       "tag": "0003_married_santa_claus",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "5",
+      "when": 1796574300000,
+      "tag": "0004_demo_controls",
+      "breakpoints": true
     }
   ]
 }
