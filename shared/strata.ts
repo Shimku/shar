@@ -190,7 +190,8 @@ export function computeStrokeInkCost(points: number[]): number {
 // Single-tile image stamp rules (instant placement, no host approval)
 export const STAMP_COIN_COST = 20;
 export const STAMP_PRICE_PENCE = 49; // £0.49
-export const STAMP_CHARITY_PERCENT = 30;
+export const PURCHASE_CHARITY_PERCENT = 30;
+export const STAMP_CHARITY_PERCENT = PURCHASE_CHARITY_PERCENT;
 export const STAMP_CHARITY_PENCE = 15; // 30% of 49p -> 15p
 export const STAMP_MAX_BYTES = 200 * 1024;
 export const STAMP_MAX_DIM = 512;
@@ -212,10 +213,21 @@ export const MINI_GAME_COOLDOWN_MS = 10_000;
 export const ODD_COOLDOWN_MS = MINI_GAME_COOLDOWN_MS;
 export const SHAR_LINK_REWARD_COINS = 50;
 export const KIND_LINK_MAX_PER_HOUR = 5;
+export const CHECK_IN_REWARD_COINS = 20;
+export const CHECK_IN_COOLDOWN_MS = 180_000;
+export const CHECK_IN_PROMPTS = [
+  "Text someone you miss",
+  "Call your mum",
+  "Thank a friend",
+  "Drink some water",
+] as const;
 
 export const SURGE_DURATION_MS = 20_000;
+export const SURGE_NEIGHBOUR_COUNT = 2;
+export const SWEEP_DURATION_MS = 5_000;
 export const CHISEL_CHARGES_PER_BUY = 5;
-export const SHOCKWAVE_BREAK_COUNT = 7;
+export const SHOCKWAVE_BREAK_COUNT = 19;
+export const BLAST_BREAK_COUNT = SHOCKWAVE_BREAK_COUNT;
 
 export interface PowerUpDef {
   id: "chisel" | "shockwave" | "surge";
@@ -230,30 +242,30 @@ export interface PowerUpDef {
 export const POWERUPS: readonly PowerUpDef[] = [
   {
     id: "chisel",
-    name: "Chisel",
-    shortDesc: "5 instant breaks",
+    name: "Sweep",
+    shortDesc: "Drag to break, 5 s",
     coinCost: 40,
     pricePence: 99,
-    charityPercent: 20,
-    charityPence: 20,
+    charityPercent: PURCHASE_CHARITY_PERCENT,
+    charityPence: 30,
   },
   {
     id: "shockwave",
-    name: "Shockwave",
-    shortDesc: "Break 7",
+    name: "Blast",
+    shortDesc: "Break 19 at once",
     coinCost: 80,
     pricePence: 199,
-    charityPercent: 30,
+    charityPercent: PURCHASE_CHARITY_PERCENT,
     charityPence: 60,
   },
   {
     id: "surge",
     name: "Surge",
-    shortDesc: "Everyone, 20 s",
+    shortDesc: "Everyone triples, 20 s",
     coinCost: 150,
     pricePence: 299,
-    charityPercent: 50,
-    charityPence: 150,
+    charityPercent: PURCHASE_CHARITY_PERCENT,
+    charityPence: 90,
   },
 ] as const;
 
@@ -326,6 +338,8 @@ export const GRAFFITI_PALETTE: readonly {
   { index: 15, name: "Indigo Ink", hex: "#312e81", rgb: [49, 46, 129] },
   { index: 16, name: "Obsidian", hex: "#18181b", rgb: [24, 24, 27] },
 ] as const;
+
+export const DRAW_SWATCHES = GRAFFITI_PALETTE.slice(0, 10);
 
 export interface SoundSlotDef {
   key: string;

@@ -1,7 +1,7 @@
 import React, { useRef } from "react";
 import { Coins, Eraser, ImagePlus, Paintbrush, RotateCw } from "lucide-react";
 import {
-  GRAFFITI_PALETTE,
+  DRAW_SWATCHES,
   INK_TANK_MAX,
   PAINT_REFILL_COIN_COST,
   STAMP_MAX_BYTES,
@@ -17,7 +17,7 @@ export interface PreparedStamp {
 export interface GraffitiDrawerProps {
   tool: "brush" | "stamp";
   onToolChange: (tool: "brush" | "stamp") => void;
-  selectedColor: number; // 0 = eraser, 1..16 = palette
+  selectedColor: number;
   onSelectColor: (idx: number) => void;
   brushSize: DrawBrushSize;
   onBrushSizeChange: (size: DrawBrushSize) => void;
@@ -106,22 +106,19 @@ export function GraffitiDrawer({
     reader.readAsDataURL(file);
   };
 
-  const inkPct = Math.max(0, Math.min(100, Math.round((inkTank / INK_TANK_MAX) * 100)));
+  const inkPct = Math.max(0, Math.min(100, (inkTank / INK_TANK_MAX) * 100));
   const isInkEmpty = inkTank <= 0.5;
   const canRefill = coins >= PAINT_REFILL_COIN_COST && !refillBusy;
 
   return (
-    <div className="w-full max-w-md mx-auto rounded-2xl strata-glass px-3 py-2.5 shadow-xl pointer-events-auto">
-      {/* Row 1: Draw / Stamp toggle + Brush tools / Ink bar */}
+    <div className="w-full max-w-md mx-auto shar-panel rounded-2xl px-3 py-2.5 pointer-events-auto">
       <div className="flex items-center justify-between gap-2 mb-2">
         <div className="flex items-center gap-1.5">
           <button
             type="button"
             onClick={() => onToolChange("brush")}
-            className={`min-h-[36px] px-3 rounded-xl text-xs font-medium flex items-center gap-1.5 transition ${
-              tool === "brush"
-                ? "bg-white text-slate-950"
-                : "bg-white/5 text-slate-300 hover:bg-white/10"
+            className={`min-h-[32px] px-3 rounded-full text-xs flex items-center gap-1.5 ${
+              tool === "brush" ? "shar-pill-on" : "shar-pill"
             }`}
           >
             <Paintbrush className="w-3.5 h-3.5" />
@@ -130,10 +127,8 @@ export function GraffitiDrawer({
           <button
             type="button"
             onClick={() => onToolChange("stamp")}
-            className={`min-h-[36px] px-3 rounded-xl text-xs font-medium flex items-center gap-1.5 transition ${
-              tool === "stamp"
-                ? "bg-white text-slate-950"
-                : "bg-white/5 text-slate-300 hover:bg-white/10"
+            className={`min-h-[32px] px-3 rounded-full text-xs flex items-center gap-1.5 ${
+              tool === "stamp" ? "shar-pill-on" : "shar-pill"
             }`}
           >
             <ImagePlus className="w-3.5 h-3.5" />
@@ -148,26 +143,20 @@ export function GraffitiDrawer({
                 type="button"
                 onClick={() => onBrushSizeChange(1)}
                 aria-label="Thin brush"
-                className={`min-h-[34px] px-2.5 rounded-lg text-[11px] font-medium flex items-center gap-1 transition ${
-                  brushSize === 1
-                    ? "bg-white/20 text-white border border-white/35"
-                    : "bg-white/5 text-slate-400 border border-transparent hover:bg-white/10"
+                className={`min-h-[32px] px-2.5 rounded-full text-[11px] ${
+                  brushSize === 1 ? "shar-pill-on" : "shar-pill"
                 }`}
               >
-                <span className="w-1.5 h-1.5 rounded-full bg-current" />
                 Thin
               </button>
               <button
                 type="button"
                 onClick={() => onBrushSizeChange(2)}
                 aria-label="Thick brush"
-                className={`min-h-[34px] px-2.5 rounded-lg text-[11px] font-medium flex items-center gap-1 transition ${
-                  brushSize === 2
-                    ? "bg-white/20 text-white border border-white/35"
-                    : "bg-white/5 text-slate-400 border border-transparent hover:bg-white/10"
+                className={`min-h-[32px] px-2.5 rounded-full text-[11px] ${
+                  brushSize === 2 ? "shar-pill-on" : "shar-pill"
                 }`}
               >
-                <span className="w-2.5 h-2.5 rounded-full bg-current" />
                 Thick
               </button>
             </>
@@ -177,10 +166,8 @@ export function GraffitiDrawer({
             type="button"
             onClick={onToggleRotateLock}
             aria-label="Rotate"
-            className={`min-h-[34px] px-2.5 rounded-lg text-[11px] font-medium flex items-center gap-1 transition ${
-              rotateLock
-                ? "bg-amber-400 text-slate-950"
-                : "bg-white/5 text-slate-300 hover:bg-white/10"
+            className={`min-h-[32px] px-2.5 rounded-full text-[11px] flex items-center gap-1 ${
+              rotateLock ? "shar-pill-on" : "shar-pill"
             }`}
           >
             <RotateCw className="w-3.5 h-3.5" />
@@ -191,13 +178,10 @@ export function GraffitiDrawer({
 
       {tool === "brush" ? (
         <div className="space-y-2">
-          {/* Ink bar or Refill button */}
           <div className="flex items-center gap-2.5">
-            <div className="flex-1 h-1.5 rounded-full bg-white/10 overflow-hidden">
+            <div className="shar-ink flex-1">
               <div
-                className={`h-full rounded-full transition-all duration-150 ${
-                  isInkEmpty ? "bg-amber-400" : "bg-sky-300"
-                }`}
+                className={`shar-ink-fill ${isInkEmpty ? "shar-ink-fill-empty" : ""}`}
                 style={{ width: `${inkPct}%` }}
               />
             </div>
@@ -206,41 +190,36 @@ export function GraffitiDrawer({
                 type="button"
                 disabled={!canRefill}
                 onClick={onRefillInk}
-                className="min-h-[32px] px-3 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-semibold shrink-0 disabled:opacity-45 flex items-center gap-1 transition"
+                className="min-h-[32px] px-3 shar-pill-on text-xs shrink-0 disabled:opacity-45 flex items-center gap-1"
               >
-                <span>Refill</span>
+                Refill
                 <Coins className="w-3.5 h-3.5" />
-                <span>{PAINT_REFILL_COIN_COST}</span>
+                <span className="font-doto">{PAINT_REFILL_COIN_COST}</span>
               </button>
             )}
           </div>
 
-          {/* Unclipped horizontal scrollable palette row */}
-          <div className="-mx-1 px-2 py-1.5 flex items-center gap-2 overflow-x-auto">
+          <div className="flex items-center gap-1.5 w-full overflow-visible">
             <button
               type="button"
               onClick={() => onSelectColor(0)}
               aria-label="Eraser"
               title="Eraser"
-              className={`w-8 h-8 rounded-full shrink-0 flex items-center justify-center border-2 transition ${
-                selectedColor === 0
-                  ? "border-white bg-white/20 ring-2 ring-white/40"
-                  : "border-white/20 bg-white/5 text-slate-300 hover:border-white/40"
+              className={`w-6 h-6 rounded-full shrink-0 flex items-center justify-center border ${
+                selectedColor === 0 ? "border-white bg-white text-black" : "border-white"
               }`}
             >
-              <Eraser className="w-4 h-4" />
+              <Eraser className="w-3 h-3" />
             </button>
-            {GRAFFITI_PALETTE.map((swatch) => (
+            {DRAW_SWATCHES.map((swatch) => (
               <button
                 key={swatch.index}
                 type="button"
                 onClick={() => onSelectColor(swatch.index)}
                 aria-label={swatch.name}
                 title={swatch.name}
-                className={`w-8 h-8 rounded-full shrink-0 border-2 transition ${
-                  selectedColor === swatch.index
-                    ? "border-white ring-2 ring-white/50 shadow-md"
-                    : "border-white/15 hover:border-white/50"
+                className={`w-6 h-6 rounded-full shrink-0 border ${
+                  selectedColor === swatch.index ? "border-white outline outline-1 outline-white" : "border-white/40"
                 }`}
                 style={{ backgroundColor: swatch.hex }}
               />
@@ -261,7 +240,7 @@ export function GraffitiDrawer({
             <div className="flex items-center justify-between gap-3 w-full">
               <div className="flex items-center gap-2.5 min-w-0">
                 <div
-                  className="w-11 h-11 bg-white/10 p-0.5 shrink-0 flex items-center justify-center"
+                  className="w-11 h-11 border border-white p-0.5 shrink-0 flex items-center justify-center"
                   style={HEX_CLIP_STYLE}
                 >
                   <img
@@ -271,12 +250,12 @@ export function GraffitiDrawer({
                     style={HEX_CLIP_STYLE}
                   />
                 </div>
-                <p className="text-xs font-medium text-white truncate">Tap a tile</p>
+                <p className="text-xs truncate">Tap a tile</p>
               </div>
               <button
                 type="button"
                 onClick={() => onStampPrepared(null)}
-                className="min-h-[38px] px-3 rounded-xl bg-white/10 hover:bg-white/15 text-xs text-slate-200 shrink-0"
+                className="min-h-[38px] px-3 shar-pill text-xs shrink-0"
               >
                 Clear
               </button>
@@ -285,7 +264,7 @@ export function GraffitiDrawer({
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
-              className="w-full min-h-[42px] rounded-xl bg-white/10 hover:bg-white/15 text-xs font-medium text-white flex items-center justify-center gap-2 transition"
+              className="w-full min-h-[42px] shar-pill text-xs flex items-center justify-center gap-2"
             >
               <ImagePlus className="w-4 h-4" />
               Choose image

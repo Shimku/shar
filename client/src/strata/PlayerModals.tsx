@@ -115,8 +115,8 @@ export function ProfileModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs">
-      <div className="w-full max-w-md rounded-3xl strata-glass border border-white/15 p-5 max-h-[85vh] overflow-y-auto shadow-2xl">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4">
+      <div className="w-full max-w-md shar-panel rounded-2xl p-5 max-h-[85vh] overflow-y-auto">
         <div className="flex items-center justify-between mb-4">
           <h2 className="text-base font-medium text-white flex items-center gap-2">
             <User className="w-4 h-4 text-slate-300" />
@@ -139,7 +139,7 @@ export function ProfileModal({
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
             placeholder="Quiet Otter"
-            className="flex-1 min-h-[46px] rounded-xl bg-white/5 border border-white/15 px-3.5 text-sm text-white focus:outline-none focus:border-amber-400"
+            className="flex-1 min-h-[46px] rounded-full bg-black border border-white px-3.5 text-sm text-white focus:outline-none"
           />
           <button
             type="submit"
@@ -294,13 +294,13 @@ export function SettingsModal({
     >
       <span className="text-sm font-medium text-white">{label}</span>
       <span
-        className={`w-11 h-6 rounded-full p-0.5 transition shrink-0 ${
-          checked ? "bg-amber-400" : "bg-white/15"
+        className={`w-11 h-6 rounded-full p-0.5 transition shrink-0 border border-white ${
+          checked ? "bg-white" : "bg-black"
         }`}
       >
         <span
-          className={`block w-5 h-5 rounded-full bg-slate-950 transition-transform ${
-            checked ? "translate-x-5" : "translate-x-0"
+          className={`block w-5 h-5 rounded-full transition-transform ${
+            checked ? "translate-x-5 bg-black" : "translate-x-0 bg-white"
           }`}
         />
       </span>
@@ -308,8 +308,8 @@ export function SettingsModal({
   );
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs">
-      <div className="w-full max-w-sm rounded-3xl strata-glass border border-white/15 p-5 shadow-2xl">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4">
+      <div className="w-full max-w-sm shar-panel rounded-2xl p-5">
         <div className="flex items-center justify-between mb-4">
           <h2 className="text-base font-medium text-white flex items-center gap-2">
             <SlidersHorizontal className="w-4 h-4 text-slate-300" />
@@ -430,18 +430,12 @@ export function CoreRevealOverlay({
   return (
     <>
       {showCinematic && (
-        <div
-          className="fixed inset-0 z-40 pointer-events-none animate-core-flood"
-          style={{
-            background:
-              "radial-gradient(circle at center, rgba(255,244,204,1) 0%, rgba(251,191,36,0.92) 45%, rgba(217,119,6,0.85) 100%)",
-          }}
-        />
+        <div className="fixed inset-0 z-40 pointer-events-none animate-core-flood bg-white" />
       )}
 
       {!showCinematic && winner && (
-        <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/75 backdrop-blur-md p-5">
-          <div className="w-full max-w-md rounded-3xl strata-glass border border-amber-400/25 p-6 text-center shadow-2xl">
+        <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/80 p-5">
+          <div className="w-full max-w-md shar-panel rounded-2xl p-6 text-center">
             <div className="w-12 h-12 rounded-2xl bg-amber-400/15 border border-amber-400/35 flex items-center justify-center mx-auto mb-4">
               {winner.isMe ? (
                 <Sparkles className="w-6 h-6 text-amber-300" />

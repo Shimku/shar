@@ -1706,6 +1706,8 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
       let movedDist = 0;
       let isRotating = false;
       let isDrawing = false;
+      let isSweeping = false;
+      let lastSweepCell = -1;
       let prevPinchDist = 0;
       let prevPinchCenterX = 0;
       let prevPinchCenterY = 0;
@@ -1963,6 +1965,18 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
         const mode = propsRef.current.interactionMode;
         const rotLocked = propsRef.current.rotateLock;
 
+        if (mode === "play" && propsRef.current.armedTool === "chisel" && !isRightOrShiftRotate) {
+          isSweeping = true;
+          isRotating = false;
+          isDrawing = false;
+          velRotX = 0;
+          velRotY = 0;
+          const hitCell = pickPlayCellAtClientPoint(e.clientX, e.clientY);
+          lastSweepCell = hitCell ?? -1;
+          if (hitCell !== null) propsRef.current.onCellTap?.(hitCell);
+          return;
+        }
+
         // Draw mode: 1-finger or left-drag draws unless Rotate lock or Right/Shift drag
         if (mode === "draw" && !rotLocked && !isRightOrShiftRotate) {
           const hit = pickExposedTileAtClientPoint(e.clientX, e.clientY);
@@ -2029,6 +2043,15 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
           return;
         }
 
+        if (isSweeping) {
+          const hitCell = pickPlayCellAtClientPoint(e.clientX, e.clientY);
+          if (hitCell !== null && hitCell !== lastSweepCell) {
+            lastSweepCell = hitCell;
+            propsRef.current.onCellTap?.(hitCell);
+          }
+          return;
+        }
+
         // Freehand brush / eraser dragging
         if (isDrawing) {
           const segDist = Math.hypot(e.clientX - lastDrawClientX, e.clientY - lastDrawClientY);
@@ -2077,6 +2100,12 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
 
         if (isDrawing) {
           stopDrawingSession();
+          return;
+        }
+
+        if (isSweeping) {
+          isSweeping = false;
+          lastSweepCell = -1;
           return;
         }
 
@@ -2263,8 +2292,8 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
             aimRingMesh.position.copy(aimNormal).multiplyScalar(layer.radius + 0.035);
             aimRingMesh.quaternion.setFromUnitVectors(upZ, aimNormal);
             const pulse = 1 + Math.sin(tSec * 6.0) * 0.08;
-            aimRingMesh.scale.setScalar((armed === "shockwave" ? 2.15 : 1.05) * pulse);
-            aimRingMat.color.setHex(armed === "shockwave" ? 0xf59e0b : 0x38bdf8);
+            aimRingMesh.scale.setScalar((armed === "shockwave" ? 2.85 : 1.05) * pulse);
+            aimRingMat.color.setHex(armed === "shockwave" ? 0xd71921 : 0xffffff);
             aimRingMesh.visible = true;
           } else {
             aimRingMesh.visible = false;

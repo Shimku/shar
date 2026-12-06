@@ -1,6 +1,8 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Check, Coins, Share2, Sparkles, Timer, X } from "lucide-react";
+import { Check, Coins, Share2, Timer, X } from "lucide-react";
 import {
+  CHECK_IN_PROMPTS,
+  CHECK_IN_REWARD_COINS,
   MINI_GAME_REWARD_COINS,
   POWERUPS,
   SHAR_LINK_REWARD_COINS,
@@ -29,7 +31,7 @@ interface MiniGameStartPayload {
   rounds?: ColourClashRound[] | QuickMathsRound[];
   sequence?: number[];
   gridSize?: number;
-  waitMs?: number;
+  delaysMs?: number[];
 }
 
 export interface WorkshopSheetProps {
@@ -65,35 +67,29 @@ export function WorkshopSheet({
   onToast,
 }: WorkshopSheetProps) {
   const [tab, setTab] = useState<"earn" | "buy">("earn");
-
-  // Mini-game state
   const [gamePhase, setGamePhase] = useState<"idle" | "playing" | "result">("idle");
   const [gameData, setGameData] = useState<MiniGameStartPayload | null>(null);
   const [roundIdx, setRoundIdx] = useState(0);
   const [picks, setPicks] = useState<number[]>([]);
   const [timeLeft, setTimeLeft] = useState(15);
   const [cooldownSec, setCooldownSec] = useState(Math.ceil(oddCooldownRemainingMs / 1000));
-  const [gameResult, setGameResult] = useState<{
-    won: boolean;
-    coinsAwarded: number;
-  } | null>(null);
-
-  // Pattern mini-game playback state
+  const [gameResult, setGameResult] = useState<{ won: boolean; coinsAwarded: number } | null>(
+    null
+  );
   const [patternShowingIdx, setPatternShowingIdx] = useState<number | null>(null);
   const [patternPlayable, setPatternPlayable] = useState(false);
-
-  // Reaction mini-game state
   const [reactionState, setReactionState] = useState<"waiting" | "flash" | "done">("waiting");
+  const [reactionStep, setReactionStep] = useState(0);
   const reactionFlashAtRef = useRef<number>(0);
-
-  // Share Shar state
+  const reactionTimesRef = useRef<number[]>([]);
   const [linkCopied, setLinkCopied] = useState(false);
   const [shareBusy, setShareBusy] = useState(false);
-
-  // Demo checkout state
   const [checkoutPowerup, setCheckoutPowerup] = useState<PowerUpDef | null>(null);
   const [buyBusy, setBuyBusy] = useState(false);
   const submittingRef = useRef(false);
+  const [checkInBusy, setCheckInBusy] = useState(false);
+  const [checkInCooldown, setCheckInCooldown] = useState(0);
+  const [promptIdx, setPromptIdx] = useState(0);
 
   useEffect(() => {
     setCooldownSec(Math.ceil(oddCooldownRemainingMs / 1000));
@@ -101,13 +97,25 @@ export function WorkshopSheet({
 
   useEffect(() => {
     if (cooldownSec <= 0) return;
-    const t = window.setInterval(() => {
-      setCooldownSec((s) => Math.max(0, s - 1));
-    }, 1000);
+    const t = window.setInterval(() => setCooldownSec((s) => Math.max(0, s - 1)), 1000);
     return () => window.clearInterval(t);
   }, [cooldownSec > 0]);
 
-  // Global mini-game countdown timer (non-reaction games)
+  useEffect(() => {
+    if (checkInCooldown <= 0) return;
+    const t = window.setInterval(() => setCheckInCooldown((s) => Math.max(0, s - 1)), 1000);
+    return () => window.clearInterval(t);
+  }, [checkInCooldown > 0]);
+
+  useEffect(() => {
+    if (!open) return;
+    const t = window.setInterval(
+      () => setPromptIdx((i) => (i + 1) % CHECK_IN_PROMPTS.length),
+      8000
+    );
+    return () => window.clearInterval(t);
+  }, [open]);
+
   useEffect(() => {
     if (gamePhase !== "playing" || !gameData) return;
     if (gameData.gameType === "reaction") return;
@@ -119,7 +127,6 @@ export function WorkshopSheet({
     return () => window.clearTimeout(t);
   }, [gamePhase, gameData, timeLeft]);
 
-  // Pattern sequence playback
   useEffect(() => {
     if (gamePhase !== "playing" || gameData?.gameType !== "pattern" || !gameData.sequence) {
       return;
@@ -127,40 +134,45 @@ export function WorkshopSheet({
     let cancelled = false;
     setPatternPlayable(false);
     setPatternShowingIdx(null);
-
     const seq = gameData.sequence;
     const timers: number[] = [];
     seq.forEach((tile, idx) => {
-      const tOn = window.setTimeout(() => {
-        if (cancelled) return;
-        setPatternShowingIdx(tile);
-        soundEngine.playUiEvent("ui_tick");
-      }, 450 + idx * 620);
-      const tOff = window.setTimeout(() => {
-        if (cancelled) return;
-        setPatternShowingIdx(null);
-      }, 450 + idx * 620 + 400);
-      timers.push(tOn, tOff);
+      timers.push(
+        window.setTimeout(() => {
+          if (!cancelled) {
+            setPatternShowingIdx(tile);
+            soundEngine.playUiEvent("ui_tick");
+          }
+        }, 450 + idx * 620)
+      );
+      timers.push(
+        window.setTimeout(() => {
+          if (!cancelled) setPatternShowingIdx(null);
+        }, 450 + idx * 620 + 400)
+      );
     });
-    const tReady = window.setTimeout(() => {
-      if (cancelled) return;
-      setPatternShowingIdx(null);
-      setPatternPlayable(true);
-    }, 450 + seq.length * 620 + 120);
-    timers.push(tReady);
-
+    timers.push(
+      window.setTimeout(() => {
+        if (!cancelled) {
+          setPatternShowingIdx(null);
+          setPatternPlayable(true);
+        }
+      }, 450 + seq.length * 620 + 120)
+    );
     return () => {
       cancelled = true;
       timers.forEach((id) => window.clearTimeout(id));
     };
   }, [gamePhase, gameData]);
 
-  // Reaction flash timer
   useEffect(() => {
     if (gamePhase !== "playing" || gameData?.gameType !== "reaction") return;
+    const delays = gameData.delaysMs?.length ? gameData.delaysMs : [1800];
+    const step = reactionStep;
+    if (step >= delays.length) return;
     setReactionState("waiting");
     reactionFlashAtRef.current = 0;
-    const waitMs = Math.max(900, Math.min(3400, gameData.waitMs ?? 1800));
+    const waitMs = Math.max(600, delays[step] ?? 1400);
     const tFlash = window.setTimeout(() => {
       reactionFlashAtRef.current = performance.now();
       setReactionState("flash");
@@ -168,14 +180,19 @@ export function WorkshopSheet({
     }, waitMs);
     const tMiss = window.setTimeout(() => {
       if (submittingRef.current) return;
-      setReactionState("done");
-      void submitGameResult(gameData, { reactionMs: 1800, early: false });
+      reactionTimesRef.current.push(1800);
+      if (step + 1 >= delays.length) {
+        setReactionState("done");
+        void submitGameResult(gameData, { reactionTimesMs: reactionTimesRef.current });
+      } else {
+        setReactionStep(step + 1);
+      }
     }, waitMs + 1500);
     return () => {
       window.clearTimeout(tFlash);
       window.clearTimeout(tMiss);
     };
-  }, [gamePhase, gameData]);
+  }, [gamePhase, gameData, reactionStep]);
 
   if (!open) return null;
 
@@ -196,19 +213,30 @@ export function WorkshopSheet({
         onToast(data.error || "Try again shortly");
         return;
       }
+      const ch = (data.challenge || {}) as Record<string, unknown>;
+      let rounds: ColourClashRound[] | QuickMathsRound[] | undefined;
+      if (data.gameType === "colour_clash") {
+        const options = (ch.options as ColourClashRound["options"]) || [];
+        const items = (ch.items as { word: string; inkHex: string }[]) || [];
+        rounds = items.map((item) => ({ word: item.word, inkHex: item.inkHex, options }));
+      } else if (data.gameType === "quick_maths") {
+        rounds = (ch.questions as QuickMathsRound[]) || [];
+      }
       setGameData({
         attemptToken: data.attemptToken,
         gameType: data.gameType,
-        timeLimitSec: data.timeLimitSec || 15,
-        rounds: data.rounds,
-        sequence: data.sequence,
-        gridSize: data.gridSize,
-        waitMs: data.waitMs,
+        timeLimitSec: Number(ch.timeLimitSec || data.timeLimitSec || 15),
+        rounds,
+        sequence: ch.sequence as number[] | undefined,
+        gridSize: ch.gridSize as number | undefined,
+        delaysMs: ch.delaysMs as number[] | undefined,
       });
       setRoundIdx(0);
       setPicks([]);
-      setTimeLeft(data.timeLimitSec || 15);
+      setTimeLeft(Number(ch.timeLimitSec || data.timeLimitSec || 15));
       setGameResult(null);
+      setReactionStep(0);
+      reactionTimesRef.current = [];
       setGamePhase("playing");
     } catch {
       onToast("Offline");
@@ -217,7 +245,7 @@ export function WorkshopSheet({
 
   const submitGameResult = async (
     activeGame: MiniGameStartPayload,
-    payload: { picks?: number[]; reactionMs?: number; early?: boolean }
+    payload: { picks?: number[]; reactionTimesMs?: number[] }
   ) => {
     if (submittingRef.current) return;
     submittingRef.current = true;
@@ -256,7 +284,12 @@ export function WorkshopSheet({
   const handleRoundPick = (choiceIdx: number) => {
     if (!gameData || gamePhase !== "playing") return;
     soundEngine.playUiEvent("ui_tick");
-    const next = [...picks, choiceIdx];
+    let value = choiceIdx;
+    if (gameData.gameType === "quick_maths") {
+      const r = (gameData.rounds as QuickMathsRound[])[roundIdx];
+      value = r.options[choiceIdx];
+    }
+    const next = [...picks, value];
     const total = gameData.rounds?.length ?? 0;
     if (roundIdx + 1 < total) {
       setPicks(next);
@@ -283,14 +316,20 @@ export function WorkshopSheet({
 
   const handleReactionTap = () => {
     if (!gameData || gamePhase !== "playing" || reactionState === "done") return;
-    setReactionState("done");
+    const delays = gameData.delaysMs?.length ? gameData.delaysMs : [1800];
     if (reactionState === "waiting") {
-      void submitGameResult(gameData, { early: true, reactionMs: 0 });
-      return;
+      reactionTimesRef.current.push(0);
+    } else {
+      const elapsed = Math.round(performance.now() - reactionFlashAtRef.current);
+      reactionTimesRef.current.push(elapsed);
+      soundEngine.playUiEvent("ui_tick");
     }
-    const elapsed = Math.round(performance.now() - reactionFlashAtRef.current);
-    soundEngine.playUiEvent("ui_tick");
-    void submitGameResult(gameData, { early: false, reactionMs: elapsed });
+    if (reactionStep + 1 >= delays.length) {
+      setReactionState("done");
+      void submitGameResult(gameData, { reactionTimesMs: reactionTimesRef.current });
+    } else {
+      setReactionStep(reactionStep + 1);
+    }
   };
 
   const handleShareShar = async () => {
@@ -308,20 +347,15 @@ export function WorkshopSheet({
         return;
       }
       const shareUrl = `${window.location.origin}/k/${data.token}`;
-
       if (typeof navigator !== "undefined" && typeof navigator.share === "function") {
         try {
-          await navigator.share({
-            title: "Shar",
-            url: shareUrl,
-          });
+          await navigator.share({ title: "Shar", url: shareUrl });
           onToast("Shared");
           return;
         } catch {
-          // fall back to clipboard
+          // clipboard
         }
       }
-
       if (navigator.clipboard?.writeText) {
         await navigator.clipboard.writeText(shareUrl);
         setLinkCopied(true);
@@ -334,6 +368,33 @@ export function WorkshopSheet({
       onToast("Offline");
     } finally {
       setShareBusy(false);
+    }
+  };
+
+  const handleCheckIn = async () => {
+    setCheckInBusy(true);
+    soundEngine.playUiEvent("ui_tick");
+    try {
+      const res = await fetch("/api/strata/workshop/check-in", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ deviceId }),
+      });
+      const data = await res.json();
+      if (!data.ok) {
+        if (data.cooldownRemainingMs) {
+          setCheckInCooldown(Math.ceil(data.cooldownRemainingMs / 1000));
+        }
+        onToast(data.error || "Wait a moment");
+        return;
+      }
+      onStateChanged({ coins: data.coins });
+      setCheckInCooldown(Math.ceil((data.cooldownMs || 180000) / 1000));
+      onToast(`+${data.coinsAwarded} coins`);
+    } catch {
+      onToast("Offline");
+    } finally {
+      setCheckInBusy(false);
     }
   };
 
@@ -350,11 +411,8 @@ export function WorkshopSheet({
         onToast(data.error || "Not enough coins");
         return;
       }
-      if (powerup.id === "surge") {
-        soundEngine.playUiEvent("surge_start");
-      } else {
-        soundEngine.playUiEvent("powerup_buy");
-      }
+      if (powerup.id === "surge") soundEngine.playUiEvent("surge_start");
+      else soundEngine.playUiEvent("powerup_buy");
       onStateChanged({
         coins: data.coins,
         chiselCharges: data.chiselCharges,
@@ -372,20 +430,19 @@ export function WorkshopSheet({
   };
 
   const gameTitleMap: Record<MiniGameType, string> = {
-    colour_clash: "Ink colour",
-    quick_maths: "Quick maths",
-    pattern: patternPlayable ? "Repeat" : "Watch",
-    reaction: reactionState === "flash" ? "Tap now" : "Wait",
+    colour_clash: "Colour Clash",
+    quick_maths: "Quick Maths",
+    pattern: patternPlayable ? "Pattern" : "Watch",
+    reaction: reactionState === "flash" ? "Tap now" : "Reaction",
   };
 
   return (
-    <div className="fixed inset-0 z-40 flex items-end justify-center bg-black/55 backdrop-blur-xs">
-      <div className="w-full max-w-lg rounded-t-3xl strata-glass border-t border-white/15 px-5 pt-4 pb-6 max-h-[86vh] overflow-y-auto shadow-2xl">
-        {/* Header */}
+    <div className="fixed inset-0 z-40 flex items-end justify-center bg-black/70">
+      <div className="w-full max-w-lg rounded-t-3xl bg-black border-t border-x border-white px-5 pt-4 pb-6 max-h-[86vh] overflow-y-auto">
         <div className="flex items-center justify-between gap-3 mb-4">
-          <h2 className="text-lg font-medium tracking-tight text-white">Tools</h2>
+          <h2 className="font-doto text-lg tracking-wide">Tools</h2>
           <div className="flex items-center gap-2">
-            <div className="flex items-center gap-1.5 rounded-full bg-amber-500/15 border border-amber-400/25 px-3 py-1 text-sm font-medium text-amber-300 tabular-nums">
+            <div className="shar-pill px-3 py-1 text-sm font-doto flex items-center gap-1.5">
               <Coins className="w-4 h-4" />
               {coins}
             </div>
@@ -393,22 +450,19 @@ export function WorkshopSheet({
               type="button"
               onClick={onClose}
               aria-label="Close"
-              className="tap-target flex items-center justify-center rounded-full bg-white/5 hover:bg-white/10 text-slate-300"
+              className="tap-target flex items-center justify-center"
             >
               <X className="w-5 h-5" />
             </button>
           </div>
         </div>
 
-        {/* Tabs */}
-        <div className="grid grid-cols-2 gap-1.5 rounded-2xl bg-white/5 p-1 mb-4">
+        <div className="grid grid-cols-2 gap-1 shar-pill p-1 mb-4">
           <button
             type="button"
             onClick={() => setTab("earn")}
-            className={`min-h-[44px] rounded-xl text-sm font-medium transition ${
-              tab === "earn"
-                ? "bg-white text-slate-950 shadow-sm"
-                : "text-slate-300 hover:text-white"
+            className={`min-h-[40px] rounded-full text-sm ${
+              tab === "earn" ? "bg-white text-black" : "text-white"
             }`}
           >
             Earn
@@ -416,10 +470,8 @@ export function WorkshopSheet({
           <button
             type="button"
             onClick={() => setTab("buy")}
-            className={`min-h-[44px] rounded-xl text-sm font-medium transition ${
-              tab === "buy"
-                ? "bg-white text-slate-950 shadow-sm"
-                : "text-slate-300 hover:text-white"
+            className={`min-h-[40px] rounded-full text-sm ${
+              tab === "buy" ? "bg-white text-black" : "text-white"
             }`}
           >
             Buy
@@ -428,51 +480,40 @@ export function WorkshopSheet({
 
         {tab === "earn" ? (
           <div className="space-y-3">
-            {/* Card 1: Quick Mini-Game */}
-            <div className="rounded-2xl bg-white/[0.04] border border-white/10 p-4">
+            <div className="shar-panel rounded-2xl p-4">
               {gamePhase === "idle" && (
                 <button
                   type="button"
                   disabled={cooldownSec > 0}
                   onClick={startQuickGame}
-                  className="w-full min-h-[50px] rounded-xl bg-sky-400/15 hover:bg-sky-400/25 border border-sky-300/30 text-sky-100 text-sm font-medium disabled:opacity-50 flex items-center justify-between px-4 transition"
+                  className="w-full min-h-[48px] shar-pill text-sm disabled:opacity-50 flex items-center justify-between px-4"
                 >
-                  <span className="flex items-center gap-2">
-                    <Sparkles className="w-4 h-4 text-sky-300" />
-                    {cooldownSec > 0 ? `Ready in ${cooldownSec}s` : "Play a quick game"}
-                  </span>
-                  <span className="flex items-center gap-1 text-amber-300 tabular-nums">
-                    <Coins className="w-3.5 h-3.5" />+{MINI_GAME_REWARD_COINS}
-                  </span>
+                  <span>{cooldownSec > 0 ? `Ready in ${cooldownSec}s` : "Play a quick game"}</span>
+                  <span className="font-doto">+{MINI_GAME_REWARD_COINS}</span>
                 </button>
               )}
 
               {gamePhase === "playing" && gameData && (
                 <div>
-                  <div className="flex items-center justify-between text-xs text-slate-300 mb-3">
-                    <span className="font-medium text-white">
-                      {gameTitleMap[gameData.gameType]}
-                    </span>
+                  <div className="flex items-center justify-between text-xs mb-3">
+                    <span>{gameTitleMap[gameData.gameType]}</span>
                     {gameData.gameType !== "reaction" && (
-                      <span className="flex items-center gap-1 tabular-nums text-amber-300">
+                      <span className="font-doto flex items-center gap-1">
                         <Timer className="w-3.5 h-3.5" />
                         {timeLeft}s
                       </span>
                     )}
                   </div>
 
-                  {/* 1. Colour Clash */}
                   {gameData.gameType === "colour_clash" &&
                     gameData.rounds &&
-                    (gameData.rounds as ColourClashRound[])[roundIdx] && (() => {
+                    (gameData.rounds as ColourClashRound[])[roundIdx] &&
+                    (() => {
                       const r = (gameData.rounds as ColourClashRound[])[roundIdx];
                       return (
                         <div className="space-y-4">
-                          <div className="rounded-2xl bg-black/35 py-5 text-center">
-                            <p
-                              className="text-3xl font-bold tracking-wider"
-                              style={{ color: r.inkHex }}
-                            >
+                          <div className="border border-white py-5 text-center">
+                            <p className="font-doto text-3xl" style={{ color: r.inkHex }}>
                               {r.word}
                             </p>
                           </div>
@@ -482,10 +523,10 @@ export function WorkshopSheet({
                                 key={opt.name}
                                 type="button"
                                 onClick={() => handleRoundPick(idx)}
-                                className="min-h-[48px] rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 flex items-center justify-center gap-2 text-sm font-medium text-white active:scale-95 transition"
+                                className="min-h-[48px] shar-pill text-sm flex items-center justify-center gap-2"
                               >
                                 <span
-                                  className="w-4 h-4 rounded-full"
+                                  className="w-3 h-3 rounded-full border border-white"
                                   style={{ backgroundColor: opt.hex }}
                                 />
                                 {opt.name}
@@ -496,17 +537,15 @@ export function WorkshopSheet({
                       );
                     })()}
 
-                  {/* 2. Quick Maths */}
                   {gameData.gameType === "quick_maths" &&
                     gameData.rounds &&
-                    (gameData.rounds as QuickMathsRound[])[roundIdx] && (() => {
+                    (gameData.rounds as QuickMathsRound[])[roundIdx] &&
+                    (() => {
                       const r = (gameData.rounds as QuickMathsRound[])[roundIdx];
                       return (
                         <div className="space-y-4">
-                          <div className="rounded-2xl bg-black/35 py-5 text-center">
-                            <p className="text-3xl font-semibold tracking-tight text-white tabular-nums">
-                              {r.prompt}
-                            </p>
+                          <div className="border border-white py-5 text-center">
+                            <p className="font-doto text-3xl">{r.prompt}</p>
                           </div>
                           <div className="grid grid-cols-2 gap-2.5">
                             {r.options.map((opt, idx) => (
@@ -514,7 +553,7 @@ export function WorkshopSheet({
                                 key={`${opt}_${idx}`}
                                 type="button"
                                 onClick={() => handleRoundPick(idx)}
-                                className="min-h-[48px] rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-lg font-medium text-white tabular-nums active:scale-95 transition"
+                                className="min-h-[48px] shar-pill font-doto text-lg"
                               >
                                 {opt}
                               </button>
@@ -524,7 +563,6 @@ export function WorkshopSheet({
                       );
                     })()}
 
-                  {/* 3. Pattern */}
                   {gameData.gameType === "pattern" && (
                     <div className="grid grid-cols-3 gap-2.5 max-w-[230px] mx-auto">
                       {Array.from({ length: 9 }, (_, i) => {
@@ -537,12 +575,12 @@ export function WorkshopSheet({
                             disabled={!patternPlayable}
                             onClick={() => handlePatternTap(i)}
                             aria-label={`Tile ${i + 1}`}
-                            className={`aspect-square rounded-xl border transition-all duration-150 ${
+                            className={`aspect-square border border-white ${
                               isLit
-                                ? "bg-amber-300 border-amber-200 scale-105 shadow-[0_0_24px_rgba(251,191,36,0.75)]"
+                                ? "bg-white"
                                 : wasPicked
-                                ? "bg-sky-400/35 border-sky-300/60"
-                                : "bg-white/5 border-white/10 hover:bg-white/10"
+                                ? "bg-[#D71921]"
+                                : "bg-black"
                             }`}
                           />
                         );
@@ -550,19 +588,16 @@ export function WorkshopSheet({
                     </div>
                   )}
 
-                  {/* 4. Reaction */}
                   {gameData.gameType === "reaction" && (
                     <div className="flex justify-center py-3">
                       <button
                         type="button"
                         onClick={handleReactionTap}
-                        className={`w-36 h-36 rounded-full border-2 flex items-center justify-center text-base font-semibold transition-all duration-100 ${
-                          reactionState === "flash"
-                            ? "bg-amber-300 border-amber-100 text-slate-950 scale-105 shadow-[0_0_45px_rgba(251,191,36,0.9)]"
-                            : "bg-slate-800/80 border-white/15 text-slate-400"
+                        className={`w-36 h-36 rounded-full border border-white flex items-center justify-center text-base ${
+                          reactionState === "flash" ? "bg-white text-black" : "bg-black text-white"
                         }`}
                       >
-                        {reactionState === "flash" ? "Tap!" : "..."}
+                        {reactionState === "flash" ? "Tap" : "Wait"}
                       </button>
                     </div>
                   )}
@@ -570,14 +605,14 @@ export function WorkshopSheet({
               )}
 
               {gamePhase === "result" && (
-                <div className="rounded-xl bg-white/5 p-3 text-center">
-                  <p className="text-sm font-medium text-white">
+                <div className="text-center">
+                  <p className="text-sm">
                     {gameResult?.won ? `+${gameResult.coinsAwarded} coins` : "Missed"}
                   </p>
                   <button
                     type="button"
                     onClick={() => setGamePhase("idle")}
-                    className="mt-3 min-h-[42px] px-5 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-medium text-white"
+                    className="mt-3 min-h-[42px] px-5 shar-pill text-xs"
                   >
                     Done
                   </button>
@@ -585,98 +620,92 @@ export function WorkshopSheet({
               )}
             </div>
 
-            {/* Card 2: Shar Link */}
-            <div className="rounded-2xl bg-white/[0.04] border border-white/10 p-4">
+            <div className="shar-panel rounded-2xl p-4">
               <button
                 type="button"
                 disabled={shareBusy}
                 onClick={handleShareShar}
-                className="w-full min-h-[50px] rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-sm font-semibold flex items-center justify-between px-4 transition disabled:opacity-60"
+                className="w-full min-h-[48px] shar-pill-on text-sm flex items-center justify-between px-4 disabled:opacity-60"
               >
                 <span className="flex items-center gap-2">
                   {linkCopied ? <Check className="w-4 h-4" /> : <Share2 className="w-4 h-4" />}
                   {linkCopied ? "Link copied" : "Share Shar"}
                 </span>
-                <span className="text-xs font-semibold tabular-nums">
-                  +{SHAR_LINK_REWARD_COINS} each
-                </span>
+                <span className="font-doto text-xs">+{SHAR_LINK_REWARD_COINS} each</span>
+              </button>
+            </div>
+
+            <div className="shar-panel rounded-2xl p-4 space-y-3">
+              <p className="text-sm">{CHECK_IN_PROMPTS[promptIdx]}</p>
+              <button
+                type="button"
+                disabled={checkInBusy || checkInCooldown > 0}
+                onClick={() => void handleCheckIn()}
+                className="w-full min-h-[44px] shar-pill text-sm disabled:opacity-50 flex items-center justify-between px-4"
+              >
+                <span>{checkInCooldown > 0 ? `Wait ${checkInCooldown}s` : "Done"}</span>
+                <span className="font-doto">+{CHECK_IN_REWARD_COINS}</span>
               </button>
             </div>
           </div>
         ) : (
           <div className="space-y-3">
+            <p className="text-xs text-center">30% of every purchase goes to charity</p>
             {POWERUPS.map((p) => {
               const canAfford = coins >= p.coinCost;
               const ownedCount =
-                p.id === "chisel"
-                  ? chiselCharges
-                  : p.id === "shockwave"
-                  ? shockwaveCharges
-                  : 0;
-
+                p.id === "chisel" ? chiselCharges : p.id === "shockwave" ? shockwaveCharges : 0;
               return (
-                <div
-                  key={p.id}
-                  className="rounded-2xl bg-white/[0.04] border border-white/10 p-3.5"
-                >
-                  <div className="flex items-center justify-between gap-2 mb-2.5">
-                    <div>
-                      <div className="flex items-center gap-2">
-                        <h3 className="text-sm font-medium text-white">{p.name}</h3>
-                        {ownedCount > 0 && (
-                          <span className="rounded-full bg-amber-400/15 text-amber-300 px-2 py-0.5 text-[11px] font-medium tabular-nums">
-                            {ownedCount}
-                          </span>
-                        )}
-                      </div>
-                      <p className="text-xs text-slate-400">{p.shortDesc}</p>
-                    </div>
+                <div key={p.id} className="shar-panel rounded-2xl p-3.5">
+                  <div className="flex items-baseline justify-between gap-2 mb-1">
+                    <h3 className="text-sm">{p.name}</h3>
+                    {ownedCount > 0 && <span className="font-doto text-xs">{ownedCount}</span>}
                   </div>
-
+                  <p className="text-xs text-neutral-400 mb-3">{p.shortDesc}</p>
                   <div className="grid grid-cols-2 gap-2">
                     <button
                       type="button"
                       disabled={!canAfford || buyBusy}
                       onClick={() => executePurchase(p, "coins")}
-                      className="min-h-[44px] rounded-xl bg-white/10 hover:bg-white/15 text-white text-sm font-medium disabled:opacity-40 flex items-center justify-center gap-1.5 tabular-nums transition"
+                      className="min-h-[44px] shar-pill text-sm disabled:opacity-40 flex items-center justify-center gap-1.5 font-doto"
                     >
-                      <Coins className="w-4 h-4 text-amber-300" />
+                      <Coins className="w-4 h-4" />
                       {p.coinCost}
                     </button>
                     <button
                       type="button"
                       disabled={buyBusy}
                       onClick={() => setCheckoutPowerup(p)}
-                      className="min-h-[44px] rounded-xl bg-amber-400/20 hover:bg-amber-400/30 border border-amber-400/35 text-amber-200 text-sm font-medium flex items-center justify-center tabular-nums transition"
+                      className="min-h-[44px] shar-pill text-sm flex flex-col items-center justify-center"
                     >
-                      {formatGbp(p.pricePence)}
+                      <span className="font-doto">{formatGbp(p.pricePence)}</span>
+                      <span className="text-[10px] text-neutral-400">
+                        {formatGbp(p.charityPence)} to charity
+                      </span>
                     </button>
                   </div>
                 </div>
               );
             })}
-
-            <p className="text-xs text-emerald-300/90 text-center pt-1 tabular-nums">
-              {formatGbpSymbol(charityTotalPence)} to charity
+            <p className="text-xs text-center font-doto pt-1">
+              {formatGbpSymbol(charityTotalPence)} raised by everyone
             </p>
           </div>
         )}
       </div>
 
-      {/* Demo Checkout Modal */}
       {checkoutPowerup && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
-          <div className="w-full max-w-xs rounded-3xl strata-glass border border-white/15 p-5 shadow-2xl">
-            <h3 className="text-base font-medium text-white">{checkoutPowerup.name}</h3>
-            <p className="text-xs text-slate-400 mt-1">
-              {formatGbp(checkoutPowerup.pricePence)} · 30% to charity
-            </p>
-
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4">
+          <div className="w-full max-w-xs shar-panel rounded-2xl p-5">
+            <h3 className="text-base">{checkoutPowerup.name}</h3>
+            <p className="text-xs text-neutral-400 mt-1">{checkoutPowerup.shortDesc}</p>
+            <p className="font-doto mt-2">{formatGbp(checkoutPowerup.pricePence)}</p>
+            <p className="text-xs mt-1">{formatGbp(checkoutPowerup.charityPence)} to charity</p>
             <div className="mt-5 grid grid-cols-2 gap-2">
               <button
                 type="button"
                 onClick={() => setCheckoutPowerup(null)}
-                className="min-h-[44px] rounded-xl bg-white/10 hover:bg-white/15 text-sm text-slate-200"
+                className="min-h-[44px] shar-pill text-sm"
               >
                 Cancel
               </button>
@@ -684,7 +713,7 @@ export function WorkshopSheet({
                 type="button"
                 disabled={buyBusy}
                 onClick={() => executePurchase(checkoutPowerup, "demo_paid")}
-                className="min-h-[44px] rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-sm font-semibold disabled:opacity-50"
+                className="min-h-[44px] shar-pill-on text-sm disabled:opacity-50"
               >
                 {buyBusy ? "..." : "Confirm"}
               </button>

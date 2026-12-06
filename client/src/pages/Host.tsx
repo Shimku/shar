@@ -221,22 +221,22 @@ export default function Host() {
 
   if (authorized === null) {
     return (
-      <div className="min-h-screen bg-[#06070b] flex items-center justify-center text-slate-400 text-sm">
-        Loading...
+      <div className="min-h-screen bg-black flex items-center justify-center text-neutral-400 text-sm font-doto">
+        SHAR
       </div>
     );
   }
 
   if (!authorized) {
     return (
-      <div className="min-h-screen bg-[#06070b] flex items-center justify-center p-5">
+      <div className="min-h-screen bg-black flex items-center justify-center p-5">
         <form
           onSubmit={handlePinSubmit}
           className="w-full max-w-sm rounded-3xl strata-glass border border-white/15 p-6 space-y-4"
         >
           <div className="flex items-center gap-2.5 text-white">
-            <Lock className="w-5 h-5 text-amber-300" />
-            <h1 className="text-lg font-medium">Shar Host</h1>
+            <Lock className="w-5 h-5" />
+            <h1 className="font-doto text-lg tracking-wide">Host</h1>
           </div>
           <input
             type="password"
@@ -244,13 +244,13 @@ export default function Host() {
             value={pinInput}
             onChange={(e) => setPinInput(e.target.value)}
             placeholder="Host PIN"
-            className="w-full min-h-[48px] rounded-xl bg-white/5 border border-white/15 px-4 text-base text-white tracking-widest focus:outline-none focus:border-amber-400"
+            className="w-full min-h-[48px] rounded-full bg-black border border-white px-4 text-base text-white tracking-widest focus:outline-none"
             autoFocus
           />
           {pinError && <p className="text-xs text-rose-400">{pinError}</p>}
           <button
             type="submit"
-            className="w-full min-h-[48px] rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-semibold text-sm transition"
+            className="w-full min-h-[48px] shar-pill-on text-sm"
           >
             Unlock
           </button>
@@ -271,20 +271,20 @@ export default function Host() {
       : "Core broken";
 
   return (
-    <div className="min-h-screen bg-[#06070b] text-slate-100 pb-16">
-      <header className="border-b border-white/10 bg-[#0a0c12]/95 backdrop-blur sticky top-0 z-20">
+    <div className="min-h-screen bg-black text-white font-grotesk pb-16">
+      <header className="border-b border-white bg-black sticky top-0 z-20">
         <div className="max-w-6xl mx-auto px-3.5 sm:px-4 py-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0">
-              <Shield className="w-5 h-5 text-amber-300 shrink-0" />
-              <h1 className="text-base font-medium text-white truncate">Shar Host</h1>
+              <Shield className="w-5 h-5 shrink-0" />
+              <h1 className="font-doto text-base tracking-wide truncate">Host</h1>
               {r && (
-                <span className="rounded-full bg-white/10 px-2.5 py-0.5 text-[11px] text-slate-300 shrink-0">
-                  #{r.id}, {r.status}
+                <span className="shar-pill px-2.5 py-0.5 text-[11px] shrink-0 font-doto">
+                  #{r.id} {r.status}
                 </span>
               )}
               {reconnecting && (
-                <span className="rounded-full border border-black/20 bg-white px-2.5 py-0.5 text-[11px] text-black shrink-0">
+                <span className="shar-pill-on px-2.5 py-0.5 text-[11px] shrink-0">
                   Reconnecting
                 </span>
               )}
@@ -538,7 +538,7 @@ export default function Host() {
             <div>
               <p className="text-xs uppercase tracking-widest text-amber-300">Winner</p>
               <h2 className="text-xl sm:text-2xl font-light text-white mt-1">
-                {r.winnerNickname || "Unknown"},{" "}
+                {r.winnerNickname || "Unknown"}{" "}
                 <span className="font-mono font-semibold text-amber-200">{r.claimCode}</span>
               </h2>
               <p className="text-xs text-slate-300 mt-1">
@@ -593,8 +593,8 @@ export default function Host() {
           </div>
           <div className="rounded-2xl strata-glass p-3.5 sm:p-4">
             <p className="text-xs text-slate-400">Charity</p>
-            <p className="text-lg sm:text-xl font-semibold text-emerald-300 mt-1 tabular-nums">
-              {formatGbpSymbol(dash?.charityTotalPence ?? 0)}
+            <p className="text-lg sm:text-xl font-doto mt-1">
+              {formatGbpSymbol(dash?.charityTotalPence ?? 0)} raised by everyone
             </p>
             <p className="text-[11px] sm:text-xs text-slate-400 mt-1 truncate">
               {r?.charityName || "Charity"}
