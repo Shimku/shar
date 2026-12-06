@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { Suspense, lazy, useEffect, useRef, useState } from "react";
 import QRCode from "qrcode";
 import { Maximize2, Minimize2, Volume2, VolumeX } from "lucide-react";
 import {
@@ -23,6 +23,22 @@ import {
 import { getStoredPrefs } from "@/strata/clientApi";
 import { startSyncLoop } from "@/strata/syncLoop";
 import { soundEngine } from "@/strata/soundEngine";
+
+const HandGestureOverlay = lazy(() => import("@/strata/hands/HandGestureOverlay"));
+
+function readHandsQuery(): boolean {
+  if (typeof window === "undefined") return false;
+  return new URLSearchParams(window.location.search).get("hands") === "1";
+}
+
+function writeHandsQuery(on: boolean) {
+  if (typeof window === "undefined") return;
+  const url = new URL(window.location.href);
+  if (on) url.searchParams.set("hands", "1");
+  else url.searchParams.delete("hands");
+  const next = `${url.pathname}${url.search}${url.hash}`;
+  window.history.replaceState({}, "", next);
+}
 
 interface ScreenState {
   round: {
@@ -77,6 +93,8 @@ export default function Screen() {
   const [showCoreCinematic, setShowCoreCinematic] = useState(false);
   const [reconnecting, setReconnecting] = useState(false);
   const [secretReveal, setSecretReveal] = useState<LastSecretReveal | null>(null);
+  const [handsEnabled, setHandsEnabled] = useState<boolean>(() => readHandsQuery());
+  const [handsCameraOff, setHandsCameraOff] = useState(false);
   const [reducedMotion] = useState<boolean>(() => {
     const stored = getStoredPrefs().reducedMotion;
     if (stored) return true;
@@ -281,6 +299,15 @@ export default function Screen() {
     setSoundEnabled((v) => !v);
   };
 
+  const toggleHands = () => {
+    setHandsEnabled((v) => {
+      const next = !v;
+      writeHandsQuery(next);
+      if (!next) setHandsCameraOff(false);
+      return next;
+    });
+  };
+
   const currentLayerIdx = state?.round.currentLayer ?? 0;
   const currentLayerDef =
     currentLayerIdx < SHELL_LAYERS.length ? SHELL_LAYERS[currentLayerIdx] : CORE_LAYER;
@@ -315,7 +342,29 @@ export default function Screen() {
         )}
       </div>
 
+      {handsEnabled && (
+        <Suspense fallback={null}>
+          <HandGestureOverlay
+            sphereRef={sphereRef}
+            roundId={state?.round.id ?? 0}
+            roundStatus={state?.round.status ?? "waiting"}
+            onStatus={(status) => setHandsCameraOff(status === "off")}
+          />
+        </Suspense>
+      )}
+
       <div className="absolute top-6 right-8 z-20 flex items-center gap-2">
+        <button
+          type="button"
+          onClick={toggleHands}
+          className={`min-h-[40px] px-4 text-sm ${handsEnabled && !handsCameraOff ? "shar-pill-on" : "shar-pill"}`}
+          style={handsEnabled && !handsCameraOff ? { borderColor: "#D71921" } : undefined}
+        >
+          Hands
+        </button>
+        {handsEnabled && handsCameraOff && (
+          <span className="min-h-[40px] px-4 shar-pill text-sm flex items-center">Camera off</span>
+        )}
         <button
           type="button"
           onClick={toggleSound}
