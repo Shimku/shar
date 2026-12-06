@@ -34,6 +34,7 @@ import {
   reportNickname,
   setSoundSlotVolume,
   setWinnerPrizeChoice,
+  claimCheckIn,
   startQuickGame,
   submitQuickGame,
   submitStamp,
@@ -261,6 +262,19 @@ export function registerStrataRoutes(app: Express) {
         reactionTimesMs: Array.isArray(reactionTimesMs) ? reactionTimesMs : undefined,
       });
       res.status(out.ok ? 200 : 400).json(out);
+    })
+  );
+
+  app.post(
+    "/api/strata/workshop/check-in",
+    withLatencyTracking(async (req, res) => {
+      const { deviceId } = req.body || {};
+      if (typeof deviceId !== "string" || !deviceId.trim()) {
+        res.status(400).json({ ok: false, error: "Missing deviceId." });
+        return;
+      }
+      const out = await claimCheckIn(deviceId.slice(0, 64));
+      res.status(out.ok ? 200 : 429).json(out);
     })
   );
 

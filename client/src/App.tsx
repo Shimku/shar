@@ -16,8 +16,8 @@ const About = lazy(() => import("./pages/About"));
 
 function PageFallback() {
   return (
-    <div className="min-h-screen bg-[#06070b] flex items-center justify-center text-xs text-slate-400">
-      Loading Shar...
+    <div className="min-h-screen bg-black flex items-center justify-center font-doto text-sm tracking-widest">
+      SHAR
     </div>
   );
 }

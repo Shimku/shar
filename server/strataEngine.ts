@@ -6,6 +6,7 @@ import {
   strataDrawStrokes,
   strataEvents,
   strataKindClaims,
+  strataKindHonours,
   strataKindLinks,
   strataMetrics,
   strataOddAttempts,
@@ -20,6 +21,8 @@ import {
   type StrataRound,
 } from "../drizzle/schema";
 import {
+  CHECK_IN_COOLDOWN_MS,
+  CHECK_IN_REWARD_COINS,
   CHISEL_CHARGES_PER_BUY,
   COIN_SPONSOR_MATCH_PENCE,
   COMBO_MILESTONES,
@@ -41,6 +44,8 @@ import {
   SPONSOR_MATCH_LABEL,
   STAMP_COIN_COST,
   SURGE_DURATION_MS,
+  SURGE_NEIGHBOUR_COUNT,
+  SWEEP_DURATION_MS,
   TAPS_PER_COIN,
   TOTAL_SHELL_CELLS,
   base64ToUint8,
@@ -418,27 +423,30 @@ export async function maybeTickSimulatedCrowd(roundId: number): Promise<void> {
           continue;
         }
         const target = alive[Math.floor(Math.random() * alive.length)];
-        const nextHp = surgeActive ? 0 : Math.max(0, cellHp[target] - 1);
-        cellHp[target] = nextHp;
-        hpChangesMap.set(target, nextHp);
-
-        if (nextHp === 0) {
-          brokenCells.push(target);
-          if (graffiti[target] !== 0) {
-            graffiti[target] = 0;
-            delete graffitiOwners[String(target)];
-            paintChangesMap.set(target, 0);
+        const simTargets = surgeActive ? selectSurgeTargets(target, cellHp) : [target];
+        for (const cIdx of simTargets) {
+          if (cellHp[cIdx] <= 0) continue;
+          const nextHp = surgeActive ? 0 : Math.max(0, cellHp[cIdx] - 1);
+          cellHp[cIdx] = nextHp;
+          hpChangesMap.set(cIdx, nextHp);
+          if (nextHp === 0) {
+            brokenCells.push(cIdx);
+            if (graffiti[cIdx] !== 0) {
+              graffiti[cIdx] = 0;
+              delete graffitiOwners[String(cIdx)];
+              paintChangesMap.set(cIdx, 0);
+            }
           }
-          if (alive.length === 1) {
-            layersBrokenCount++;
-            currentLayer = computeCurrentLayer(cellHp, coreHp);
-            await tx.insert(strataEvents).values({
-              roundId: round.id,
-              kind: "layer_break",
-              message: `${simName} broke ${layer.name}`,
-              actorNickname: simName,
-            });
-          }
+        }
+        if (brokenCells.length > 0 && !alive.some((i) => cellHp[i] > 0)) {
+          layersBrokenCount++;
+          currentLayer = computeCurrentLayer(cellHp, coreHp);
+          await tx.insert(strataEvents).values({
+            roundId: round.id,
+            kind: "layer_break",
+            message: `${simName} broke ${layer.name}`,
+            actorNickname: simName,
+          });
         }
       } else if (currentLayer === 5 && coreHp > 0) {
         coreHp = Math.max(0, coreHp - (surgeActive ? 3 : 1));
@@ -873,6 +881,26 @@ export interface ProcessBatchInput {
   eraseOps?: BatchEraseOpInput[];
 }
 
+function selectSurgeTargets(cellIndex: number, cellHp: Uint8Array): number[] {
+  const wanted = 1 + SURGE_NEIGHBOUR_COUNT;
+  const chosen: number[] = [];
+  if (cellHp[cellIndex] > 0) chosen.push(cellIndex);
+  const cell = getGoldbergCell(cellIndex);
+  if (cell) {
+    for (const nIdx of cell.neighbours) {
+      if (chosen.length >= wanted) break;
+      if (cellHp[nIdx] > 0 && !chosen.includes(nIdx)) chosen.push(nIdx);
+    }
+  }
+  if (chosen.length < wanted) {
+    for (const c of getNearestCellsInLayer(cellIndex, 8)) {
+      if (chosen.length >= wanted) break;
+      if (cellHp[c] > 0 && !chosen.includes(c)) chosen.push(c);
+    }
+  }
+  return chosen;
+}
+
 function selectShockwaveTargets(cellIndex: number, cellHp: Uint8Array): number[] {
   const chosen = new Set<number>();
   if (cellHp[cellIndex] > 0) chosen.add(cellIndex);
@@ -984,6 +1012,7 @@ export async function processBatch(input: ProcessBatchInput) {
     let pRateCount = player.rateWindowTaps;
     let pChisel = player.chiselCharges;
     let pShockwave = player.shockwaveCharges;
+    let pSweepEndsAt = Number(player.lastBrushAt || 0);
     const refilledTank = computeRefilledPaintTank(
       player.paintTank,
       Number(player.paintTankUpdatedAt || 0),
@@ -1016,7 +1045,9 @@ export async function processBatch(input: ProcessBatchInput) {
         pRateStart = tapTs;
         pRateCount = 0;
       }
-      if (pRateCount >= MAX_TAPS_PER_SECOND) {
+      const sweepLive = pSweepEndsAt > now;
+      const rateCap = sweepLive || tap.useChisel === true ? 40 : MAX_TAPS_PER_SECOND;
+      if (pRateCount >= rateCap) {
         continue;
       }
       pRateCount++;
@@ -1053,7 +1084,7 @@ export async function processBatch(input: ProcessBatchInput) {
 
         if (inLayer && cellHp[idx] > 0) {
           let targetCells = [idx];
-          let instantBreak = surgeActive;
+          let instantBreak = false;
 
           // Targeted power-ups ONLY fire when explicitly armed by the player
           if (pShockwave > 0 && tap.useShockwave === true) {
@@ -1061,8 +1092,14 @@ export async function processBatch(input: ProcessBatchInput) {
             targetCells = selectShockwaveTargets(idx, cellHp);
             shockwaveCells.push(...targetCells);
             instantBreak = true;
-          } else if (pChisel > 0 && tap.useChisel === true) {
-            pChisel -= 1;
+          } else if (tap.useChisel === true && (pSweepEndsAt > now || pChisel > 0)) {
+            if (pSweepEndsAt <= now && pChisel > 0) {
+              pChisel -= 1;
+              pSweepEndsAt = now + SWEEP_DURATION_MS;
+            }
+            instantBreak = true;
+          } else if (surgeActive) {
+            targetCells = selectSurgeTargets(idx, cellHp);
             instantBreak = true;
           }
 
@@ -1108,8 +1145,11 @@ export async function processBatch(input: ProcessBatchInput) {
         if (pShockwave > 0 && tap.useShockwave === true) {
           pShockwave -= 1;
           coreStep = 15;
-        } else if (pChisel > 0 && tap.useChisel === true) {
-          pChisel -= 1;
+        } else if (tap.useChisel === true && (pSweepEndsAt > now || pChisel > 0)) {
+          if (pSweepEndsAt <= now && pChisel > 0) {
+            pChisel -= 1;
+            pSweepEndsAt = now + SWEEP_DURATION_MS;
+          }
           coreStep = 10;
         }
         coreHp = Math.max(0, coreHp - coreStep);
@@ -1317,6 +1357,7 @@ export async function processBatch(input: ProcessBatchInput) {
         rateWindowTaps: pRateCount,
         chiselCharges: pChisel,
         shockwaveCharges: pShockwave,
+        lastBrushAt: pSweepEndsAt,
         paintTank: pPaintTank,
         paintTankUpdatedAt: pPaintTankUpdatedAt,
         pendingToastsJson: "[]",
@@ -1882,6 +1923,58 @@ export async function submitQuickGame(
       coinsAwarded,
       newCoins: player.coins + coinsAwarded,
       cooldownMs: MINI_GAME_COOLDOWN_MS,
+    };
+  });
+}
+
+export async function claimCheckIn(deviceId: string) {
+  const db = await requireDb();
+  const round = await ensureCurrentRound();
+  const player = await ensurePlayer(round.id, deviceId);
+  const now = Date.now();
+
+  return db.transaction(async (tx) => {
+    const recent = await tx
+      .select()
+      .from(strataKindHonours)
+      .where(
+        and(
+          eq(strataKindHonours.deviceId, deviceId),
+          gt(strataKindHonours.claimedAt, now - CHECK_IN_COOLDOWN_MS)
+        )
+      )
+      .limit(1);
+
+    if (recent.length > 0) {
+      const remaining = CHECK_IN_COOLDOWN_MS - (now - Number(recent[0].claimedAt));
+      return {
+        ok: false,
+        error: "Wait a moment.",
+        cooldownRemainingMs: Math.max(0, remaining),
+      };
+    }
+
+    await tx.insert(strataKindHonours).values({
+      roundId: round.id,
+      deviceId,
+      claimedAt: now,
+    });
+
+    const nextCoins = player.coins + CHECK_IN_REWARD_COINS;
+    await tx
+      .update(strataPlayers)
+      .set({
+        coins: nextCoins,
+        coinsEarnedTotal: player.coinsEarnedTotal + CHECK_IN_REWARD_COINS,
+        lastSeenAt: now,
+      })
+      .where(eq(strataPlayers.id, player.id));
+
+    return {
+      ok: true,
+      coinsAwarded: CHECK_IN_REWARD_COINS,
+      coins: nextCoins,
+      cooldownMs: CHECK_IN_COOLDOWN_MS,
     };
   });
 }

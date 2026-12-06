@@ -163,7 +163,7 @@ export default function HostSounds() {
 
   if (authorized === null) {
     return (
-      <div className="min-h-screen bg-[#06070b] flex items-center justify-center text-slate-400 text-sm">
+      <div className="min-h-screen bg-black flex items-center justify-center text-neutral-400 text-sm font-doto">
         Loading...
       </div>
     );
@@ -171,7 +171,7 @@ export default function HostSounds() {
 
   if (!authorized) {
     return (
-      <div className="min-h-screen bg-[#06070b] flex items-center justify-center p-5">
+      <div className="min-h-screen bg-black flex items-center justify-center p-5">
         <form
           onSubmit={handlePinSubmit}
           className="w-full max-w-sm rounded-3xl strata-glass border border-white/15 p-6 space-y-4"
@@ -202,8 +202,8 @@ export default function HostSounds() {
   }
 
   return (
-    <div className="min-h-screen bg-[#06070b] text-slate-100 pb-16">
-      <header className="border-b border-white/10 bg-[#0a0c12]/90 backdrop-blur sticky top-0 z-20">
+    <div className="min-h-screen bg-black text-white font-grotesk pb-16">
+      <header className="border-b border-white bg-black sticky top-0 z-20">
         <div className="max-w-5xl mx-auto px-4 py-3.5 flex items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
             <Link

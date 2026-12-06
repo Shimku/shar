@@ -371,13 +371,13 @@ describe("Shar Polish Pass 3 end-to-end verification", () => {
     expect(buyChisel.json.coins).toBe(40);
     expect(buyChisel.json.charityTotalPence).toBe(charityBefore + COIN_SPONSOR_MATCH_PENCE);
 
-    // Buy Surge with demo checkout (+150p)
+    // Buy Surge with demo checkout (30% of £2.99 = 90p)
     const buySurge = await api("/api/strata/workshop/buy", {
       method: "POST",
       body: JSON.stringify({ deviceId: sender, powerupId: "surge", method: "demo_paid" }),
     });
     expect(buySurge.ok).toBe(true);
-    expect(buySurge.json.charityTotalPence).toBe(charityBefore + COIN_SPONSOR_MATCH_PENCE + 150);
+    expect(buySurge.json.charityTotalPence).toBe(charityBefore + COIN_SPONSOR_MATCH_PENCE + 90);
     expect(buySurge.json.surgeRemainingMs).toBeGreaterThan(15000);
   }, 15000);
 
