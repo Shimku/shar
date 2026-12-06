@@ -19,7 +19,9 @@ import {
   getGoldbergCell,
   getGoldbergLayerCells,
   getLayerForCell,
+  interpolatePointerSamples,
   projectUnitPointToCellUv,
+  shouldDrawInsteadOfRotate,
   type BatchDrawStrokeInput,
   type BatchEraseOpInput,
   type DrawBrushSize,
@@ -1070,7 +1072,7 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
       const ensureDrawOverlay = (cellIndex: number): DrawOverlayEntry | null => {
         const existing = drawOverlays.get(cellIndex);
         if (existing) return existing;
-        const geo = buildTileCapGeometry(cellIndex, 0.0045);
+        const geo = buildTileCapGeometry(cellIndex, 0.0065);
         if (!geo) return null;
         const canvas = document.createElement("canvas");
         canvas.width = DRAW_TEX_SIZE;
@@ -1091,13 +1093,16 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
           map: texture,
           transparent: true,
           depthWrite: false,
+          depthTest: true,
           toneMapped: false,
           polygonOffset: true,
-          polygonOffsetFactor: -1,
+          polygonOffsetFactor: -4,
+          polygonOffsetUnits: -4,
         });
         const mesh = new THREE.Mesh(geo, material);
+        mesh.userData.drawCellIndex = cellIndex;
         mesh.frustumCulled = false;
-        mesh.renderOrder = 2;
+        mesh.renderOrder = 30;
         sphereGroup.add(mesh);
 
         const entry: DrawOverlayEntry = { mesh, material, canvas, ctx, texture };
@@ -1412,6 +1417,13 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
         uz: number;
       }
 
+      const faceKindFromHit = (hit: THREE.Intersection): number => {
+        const geom = (hit.object as THREE.Mesh).geometry as THREE.BufferGeometry;
+        const attr = geom.getAttribute("aFaceKind");
+        if (!attr || hit.faceIndex == null) return 0;
+        return Number(attr.getX(hit.faceIndex * 3)) || 0;
+      };
+
       /** Raycast ALL shell layers (0..4) and return the closest intact exposed tile + UV. */
       const pickExposedTileAtClientPoint = (
         clientX: number,
@@ -1424,8 +1436,36 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
         raycaster.setFromCamera(pointerNdc, camera);
         sphereGroup.updateMatrixWorld();
 
-        const hits = raycaster.intersectObjects(shellMeshes, false);
+        const overlayMeshes: THREE.Object3D[] = [];
+        drawOverlays.forEach((entry) => overlayMeshes.push(entry.mesh));
+        const targets =
+          overlayMeshes.length > 0 ? overlayMeshes.concat(shellMeshes) : shellMeshes;
+        const hits = raycaster.intersectObjects(targets, false);
+
+        let fallback: ExposedHit | null = null;
         for (const hit of hits) {
+          if (hit.object.userData.drawCellIndex != null) {
+            const cellIndex = hit.object.userData.drawCellIndex as number;
+            const cell = getGoldbergCell(cellIndex);
+            if (!cell) continue;
+            const vis = layerVisuals[cell.layerIndex];
+            const localIdx = cellIndex - SHELL_LAYERS[cell.layerIndex].startIndex;
+            if (!vis || vis.aliveFlags[localIdx] !== 1) continue;
+            invSphereMat.copy(sphereGroup.matrixWorld).invert();
+            tmpLocalPt.copy(hit.point).applyMatrix4(invSphereMat).normalize();
+            const u = hit.uv ? hit.uv.x : 0.5;
+            const v = hit.uv ? hit.uv.y : 0.5;
+            return {
+              cellIndex,
+              layerIndex: cell.layerIndex,
+              u,
+              v,
+              ux: tmpLocalPt.x,
+              uy: tmpLocalPt.y,
+              uz: tmpLocalPt.z,
+            };
+          }
+
           if (hit.faceIndex == null) continue;
           const layerIndex = hit.object.userData.layerIndex as number;
           const vis = layerVisuals[layerIndex];
@@ -1440,8 +1480,7 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
           invSphereMat.copy(sphereGroup.matrixWorld).invert();
           tmpLocalPt.copy(hit.point).applyMatrix4(invSphereMat).normalize();
           const [u, v] = projectUnitPointToCellUv(cell, tmpLocalPt.x, tmpLocalPt.y, tmpLocalPt.z);
-
-          return {
+          const result: ExposedHit = {
             cellIndex,
             layerIndex,
             u,
@@ -1450,8 +1489,12 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
             uy: tmpLocalPt.y,
             uz: tmpLocalPt.z,
           };
+          // Skip dead outer tiles (already filtered) and prefer the tactile cap so
+          // bevels/sidewalls do not pin a stroke to the tile edge.
+          if (faceKindFromHit(hit) < 0.25) return result;
+          if (!fallback) fallback = result;
         }
-        return null;
+        return fallback;
       };
 
       /** Raycast active layer (for Play mode taps & armed power-ups). */
@@ -1938,7 +1981,12 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
 
       const handlePointerDown = (e: PointerEvent) => {
         if (!propsRef.current.interactive) return;
-        renderer.domElement.setPointerCapture(e.pointerId);
+        e.preventDefault();
+        try {
+          renderer.domElement.setPointerCapture(e.pointerId);
+        } catch {
+          // Some mobile browsers reject capture; touch-action + preventDefault still hold the drag.
+        }
         activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
         resettingCamera = false;
 
@@ -1977,34 +2025,42 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
           return;
         }
 
-        // Draw mode: 1-finger or left-drag draws unless Rotate lock or Right/Shift drag
-        if (mode === "draw" && !rotLocked && !isRightOrShiftRotate) {
-          const hit = pickExposedTileAtClientPoint(e.clientX, e.clientY);
-          if (hit) {
-            isDrawing = true;
-            isRotating = false;
-            lastDrawClientX = e.clientX;
-            lastDrawClientY = e.clientY;
-            velRotX = 0;
-            velRotY = 0;
-            const hasInkOrEraser =
-              propsRef.current.drawColorIdx === 0 ||
-              (propsRef.current.getRemainingInk ? propsRef.current.getRemainingInk() > 0.1 : true);
-            if (hasInkOrEraser) {
-              propsRef.current.onDrawActiveChange?.(true);
-            }
-            applyDrawSample(hit);
-            return;
+        // Draw mode: 1-finger / left-drag always draws. Do not fall through to rotate
+        // if the first sample misses a tile (phone gaps / fat finger).
+        if (
+          shouldDrawInsteadOfRotate({
+            interactionMode: mode,
+            rotateLock: rotLocked,
+            isRightOrShiftRotate,
+          })
+        ) {
+          isDrawing = true;
+          isRotating = false;
+          lastDrawClientX = e.clientX;
+          lastDrawClientY = e.clientY;
+          velRotX = 0;
+          velRotY = 0;
+          const hasInkOrEraser =
+            propsRef.current.drawColorIdx === 0 ||
+            (propsRef.current.getRemainingInk ? propsRef.current.getRemainingInk() > 0.1 : true);
+          if (hasInkOrEraser) {
+            propsRef.current.onDrawActiveChange?.(true);
           }
+          const hit = pickExposedTileAtClientPoint(e.clientX, e.clientY);
+          if (hit) applyDrawSample(hit);
+          return;
         }
 
-        // Otherwise start rotating (Play mode, Rotate lock, Stamp drag, Right/Shift drag, or dragging empty space)
+        // Otherwise start rotating (Play mode, Rotate lock, Stamp drag, Right/Shift drag)
         isDrawing = false;
         isRotating = true;
       };
 
       const handlePointerMove = (e: PointerEvent) => {
         if (!propsRef.current.interactive) return;
+        if (activePointers.size > 0 || isDrawing || isSweeping) {
+          e.preventDefault();
+        }
 
         // Hover aim ring when armed power-up is active on desktop
         if (activePointers.size === 0) {
@@ -2054,13 +2110,14 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
 
         // Freehand brush / eraser dragging
         if (isDrawing) {
-          const segDist = Math.hypot(e.clientX - lastDrawClientX, e.clientY - lastDrawClientY);
-          const steps = Math.max(1, Math.min(20, Math.ceil(segDist / 6)));
-          for (let s = 1; s <= steps; s++) {
-            const t = s / steps;
-            const sx = lastDrawClientX + (e.clientX - lastDrawClientX) * t;
-            const sy = lastDrawClientY + (e.clientY - lastDrawClientY) * t;
-            const hit = pickExposedTileAtClientPoint(sx, sy);
+          const samples = interpolatePointerSamples(
+            lastDrawClientX,
+            lastDrawClientY,
+            e.clientX,
+            e.clientY
+          );
+          for (const sample of samples) {
+            const hit = pickExposedTileAtClientPoint(sample.x, sample.y);
             if (hit) {
               applyDrawSample(hit);
             } else {
@@ -2094,6 +2151,13 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
 
       const handlePointerUp = (e: PointerEvent) => {
         if (!propsRef.current.interactive) return;
+        try {
+          if (renderer.domElement.hasPointerCapture(e.pointerId)) {
+            renderer.domElement.releasePointerCapture(e.pointerId);
+          }
+        } catch {
+          // ignore
+        }
         const wasSingle = activePointers.size === 1;
         activePointers.delete(e.pointerId);
         if (activePointers.size < 2) prevPinchDist = 0;
@@ -2176,12 +2240,21 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
         targetCameraDist = cameraDist;
       };
 
+      const handleTouchMove = (e: TouchEvent) => {
+        if (!propsRef.current.interactive) return;
+        e.preventDefault();
+      };
+
       renderer.domElement.style.touchAction = "none";
+      renderer.domElement.style.display = "block";
+      renderer.domElement.style.userSelect = "none";
+      container.style.touchAction = "none";
       renderer.domElement.addEventListener("contextmenu", handleContextMenu);
-      renderer.domElement.addEventListener("pointerdown", handlePointerDown);
-      renderer.domElement.addEventListener("pointermove", handlePointerMove);
+      renderer.domElement.addEventListener("pointerdown", handlePointerDown, { passive: false });
+      renderer.domElement.addEventListener("pointermove", handlePointerMove, { passive: false });
       renderer.domElement.addEventListener("pointerup", handlePointerUp);
       renderer.domElement.addEventListener("pointercancel", handlePointerUp);
+      renderer.domElement.addEventListener("touchmove", handleTouchMove, { passive: false });
       renderer.domElement.addEventListener("wheel", handleWheel, { passive: false });
 
       const handleResize = () => {
@@ -2327,6 +2400,13 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
           haloMat.opacity = propsRef.current.finalStretch ? 0.9 : 0.45;
         }
 
+        const drawLocksRotation =
+          propsRef.current.interactionMode === "draw" && !propsRef.current.rotateLock;
+        if (isDrawing || isSweeping || drawLocksRotation) {
+          velRotX = 0;
+          velRotY = 0;
+        }
+
         // Camera reset or inertia
         if (resettingCamera) {
           const ease = Math.min(1, dt * 7.5);
@@ -2344,7 +2424,7 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
             cameraDist = targetCameraDist;
             resettingCamera = false;
           }
-        } else if (!isRotating && !isDrawing) {
+        } else if (!isRotating && !isDrawing && !isSweeping && !drawLocksRotation) {
           if (propsRef.current.screenMode && !isReduced) {
             sphereGroup.rotation.y += 0.15 * dt;
           }
@@ -2435,6 +2515,7 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
         renderer.domElement.removeEventListener("pointermove", handlePointerMove);
         renderer.domElement.removeEventListener("pointerup", handlePointerUp);
         renderer.domElement.removeEventListener("pointercancel", handlePointerUp);
+        renderer.domElement.removeEventListener("touchmove", handleTouchMove);
         renderer.domElement.removeEventListener("wheel", handleWheel);
         floorGlowTex.dispose();
         floorGlowGeo.dispose();
@@ -2488,7 +2569,7 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(
     }, [bgLayerIdx]);
 
     return (
-      <div className={`relative w-full h-full select-none overflow-hidden ${className}`}>
+      <div className={`relative w-full h-full select-none overflow-hidden touch-none ${className}`}>
         {ALL_LAYERS.map((layer) => (
           <div
             key={layer.key}

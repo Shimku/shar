@@ -1138,7 +1138,7 @@ export default function Home() {
       </header>
 
       {/* FREE SPACE: Sphere fits into exact remaining area between top bar and bottom bar */}
-      <main className="relative flex-1 min-h-0 w-full overflow-hidden">
+      <main className="relative flex-1 min-h-0 w-full overflow-hidden touch-none">
         <SphereCanvas
           ref={sphereRef}
           interactionMode={interactionMode}
@@ -1215,7 +1215,10 @@ export default function Home() {
 
       {/* BOTTOM BAR: Reserved height, NEVER overlaps sphere */}
       <footer className="shrink-0 z-20 w-full max-w-xl mx-auto px-3 pt-1.5 pb-2.5 flex flex-col gap-2">
-        {mode === "draw" && (
+        <div
+          className={mode === "draw" ? "" : "invisible pointer-events-none"}
+          aria-hidden={mode !== "draw"}
+        >
           <GraffitiDrawer
             tool={drawTool}
             onToolChange={setDrawTool}
@@ -1233,7 +1236,7 @@ export default function Home() {
             onStampPrepared={setPreparedStamp}
             onToast={pushToast}
           />
-        )}
+        </div>
 
         {hasQuickPowerups && (
           <div className="flex items-center justify-center gap-2">

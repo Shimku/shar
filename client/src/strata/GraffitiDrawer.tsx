@@ -111,7 +111,7 @@ export function GraffitiDrawer({
   const canRefill = coins >= PAINT_REFILL_COIN_COST && !refillBusy;
 
   return (
-    <div className="w-full max-w-md mx-auto shar-panel rounded-2xl px-3 py-2.5 pointer-events-auto">
+    <div className="w-full max-w-md mx-auto shar-panel rounded-2xl px-3 py-2.5 pointer-events-auto min-h-[7.75rem]">
       <div className="flex items-center justify-between gap-2 mb-2">
         <div className="flex items-center gap-1.5">
           <button
