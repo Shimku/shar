@@ -1027,3 +1027,106 @@ export function generateClaimCode(): string {
   }
   return code;
 }
+
+export type DemoSize = "small" | "medium" | "full";
+
+export const DEMO_SIZE_PRESETS: Record<
+  DemoSize,
+  { label: string; layers: number; tilesPerLayer: number | null; coreMaxHp: number }
+> = {
+  small: { label: "Small", layers: 3, tilesPerLayer: 42, coreMaxHp: 18 },
+  medium: { label: "Medium", layers: 5, tilesPerLayer: 120, coreMaxHp: 36 },
+  full: { label: "Full", layers: 5, tilesPerLayer: null, coreMaxHp: 60 },
+};
+
+export const HUMAN_BOT_TAP_RATE = 1;
+export const PLAYER_POLL_MS = 400;
+export const SCREEN_POLL_MS = 300;
+export const HOST_POLL_MS = 400;
+
+export const PLAYER_COLOURS = [
+  "#D71921",
+  "#f8fafc",
+  "#93c5fd",
+  "#fbbf24",
+  "#86efac",
+  "#e879f9",
+  "#67e8f9",
+  "#fdba74",
+] as const;
+
+export interface RecentTapEvent {
+  cellIndex: number;
+  deviceId: string;
+  nickname: string;
+  colour: string;
+  ts: number;
+  isSim: boolean;
+}
+
+export function parseDemoSize(raw: unknown): DemoSize {
+  if (raw === "small" || raw === "medium" || raw === "full") return raw;
+  return "full";
+}
+
+export function parseSimSpeed(raw: unknown): 1 | 2 | 4 {
+  const n = Number(raw);
+  if (n >= 4) return 4;
+  if (n >= 2) return 2;
+  return 1;
+}
+
+export function playerColourFromId(id: string): string {
+  let h = 2166136261;
+  for (let i = 0; i < id.length; i++) {
+    h ^= id.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return PLAYER_COLOURS[(h >>> 0) % PLAYER_COLOURS.length];
+}
+
+export function pickDemoLayerTiles(layerIndex: number, count: number): number[] {
+  const layer = SHELL_LAYERS[layerIndex];
+  if (!layer) return [];
+  const n = Math.max(1, Math.min(layer.cellCount, Math.round(count)));
+  if (n >= layer.cellCount) {
+    const all: number[] = [];
+    for (let i = 0; i < layer.cellCount; i++) all.push(layer.startIndex + i);
+    return all;
+  }
+  const out: number[] = [];
+  for (let i = 0; i < n; i++) {
+    out.push(layer.startIndex + Math.floor((i * layer.cellCount) / n));
+  }
+  return out;
+}
+
+export function createDemoSizedCellHp(size: DemoSize, layerMaxHp: number[]): Uint8Array {
+  const hp = createInitialCellHp(layerMaxHp);
+  if (size === "full") return hp;
+  const preset = DEMO_SIZE_PRESETS[size];
+  const keep = new Set<number>();
+  for (let li = 0; li < preset.layers && li < SHELL_LAYERS.length; li++) {
+    const count = preset.tilesPerLayer ?? SHELL_LAYERS[li].cellCount;
+    for (const idx of pickDemoLayerTiles(li, count)) keep.add(idx);
+  }
+  for (let i = 0; i < hp.length; i++) {
+    if (!keep.has(i)) hp[i] = 0;
+  }
+  return hp;
+}
+
+export function countTilesLeft(cellHp: Uint8Array, coreHp: number, currentLayer: number): number {
+  if (currentLayer >= 5) return Math.max(0, coreHp);
+  return countRemainingInLayer(cellHp, currentLayer);
+}
+
+export function tapRateFromSpeed(speed: 1 | 2 | 4): number {
+  return HUMAN_BOT_TAP_RATE * speed;
+}
+
+export function simSpeedFromTapRate(rate: number): 1 | 2 | 4 {
+  if (rate >= 3.5) return 4;
+  if (rate >= 1.5) return 2;
+  return 1;
+}
