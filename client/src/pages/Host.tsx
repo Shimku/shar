@@ -66,6 +66,7 @@ interface HostDashboard {
     nickname: string;
     taps: number;
     coins: number;
+    gems: number;
     isSim: boolean;
     isRemoved: boolean;
     lastSeenAt: number;
@@ -109,11 +110,28 @@ export default function Host() {
   const [reconnecting, setReconnecting] = useState(false);
 
   const [confirmAction, setConfirmAction] = useState<null | "reset" | "wipe_all">(null);
+  const [memes, setMemes] = useState<
+    { id: number; publicUrl: string; fileName: string; placeholder?: boolean }[]
+  >([]);
 
   const notify = (msg: string) => {
     setToast(msg);
     window.setTimeout(() => setToast(null), 2600);
   };
+
+  const fetchMemes = useCallback(async () => {
+    try {
+      const res = await fetch("/api/strata/host/memes", {
+        headers: hostHeaders(),
+        cache: "no-store",
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      setMemes([...(data.placeholders || []), ...(data.uploaded || [])]);
+    } catch {
+      // Host meme list is optional until migration 0005 lands.
+    }
+  }, []);
 
   const fetchDash = useCallback(async () => {
     try {
@@ -151,7 +169,10 @@ export default function Host() {
       .then((r) => r.json())
       .then((d) => {
         setAuthorized(Boolean(d?.authorized));
-        if (d?.authorized) void fetchDash();
+        if (d?.authorized) {
+          void fetchDash();
+          void fetchMemes();
+        }
       })
       .catch(() => setAuthorized(false));
   }, []);
@@ -182,6 +203,7 @@ export default function Host() {
     if (data.token) setHostToken(data.token);
     setAuthorized(true);
     void fetchDash();
+    void fetchMemes();
   };
 
   const postHost = async (path: string, body: Record<string, unknown> = {}) => {
@@ -484,7 +506,10 @@ export default function Host() {
               type="button"
               onClick={() =>
                 postHost("prize-draw").then((d) => {
-                  if (d.ok) notify(d.revealedCore ? "Core revealed, draw started" : "Prize draw started");
+                  if (!d.ok) return;
+                  if (d.winnerNickname) notify(`${d.winnerNickname} won`);
+                  else if (d.revealedCore) notify("Core revealed, draw started");
+                  else notify("Prize draw started");
                 })
               }
               className="min-h-[48px] rounded-full border border-black/20 text-xs font-medium"
@@ -532,14 +557,82 @@ export default function Host() {
           </div>
         </section>
 
+        <section className="rounded-3xl border border-black/10 bg-white text-black p-4 sm:p-5 space-y-4">
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-sm font-medium">Secret memes</h2>
+            <p className="text-[11px] text-black/50">Two secrets per layer. First tap reveals.</p>
+          </div>
+          <div className="grid grid-cols-4 sm:grid-cols-6 gap-2">
+            {memes.map((m) => (
+              <div key={m.id} className="relative">
+                <img
+                  src={m.publicUrl}
+                  alt={m.fileName}
+                  className="w-full aspect-square object-cover border border-black/15"
+                />
+                {!m.placeholder && (
+                  <button
+                    type="button"
+                    aria-label="Remove meme"
+                    onClick={() => {
+                      fetch(`/api/strata/host/memes/${m.id}`, {
+                        method: "DELETE",
+                        headers: hostHeaders(),
+                      }).then(() => void fetchMemes());
+                    }}
+                    className="absolute top-1 right-1 min-w-[28px] min-h-[28px] rounded-full bg-black text-white text-xs"
+                  >
+                    x
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+          <label className="block">
+            <span className="text-xs text-black/60">Upload a meme</span>
+            <input
+              type="file"
+              accept="image/png,image/jpeg,image/webp,image/gif,image/svg+xml"
+              className="mt-1.5 block w-full text-xs"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                e.target.value = "";
+                if (!file) return;
+                const reader = new FileReader();
+                reader.onload = () => {
+                  const dataUrl = String(reader.result || "");
+                  fetch("/api/strata/host/memes", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json", ...hostHeaders() },
+                    body: JSON.stringify({
+                      dataBase64: dataUrl,
+                      fileName: file.name,
+                      mimeType: file.type || "image/png",
+                    }),
+                  })
+                    .then((res) => res.json())
+                    .then((d) => {
+                      if (d.ok) {
+                        notify("Meme uploaded");
+                        void fetchMemes();
+                      } else notify(d.error || "Upload failed");
+                    })
+                    .catch(() => notify("Upload failed"));
+                };
+                reader.readAsDataURL(file);
+              }}
+            />
+          </label>
+        </section>
+
         {/* Winner Card */}
         {r?.status === "completed" && (
-          <section className="rounded-3xl bg-amber-500/10 border border-amber-400/35 p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <section className="shar-panel rounded-2xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div>
-              <p className="text-xs uppercase tracking-widest text-amber-300">Winner</p>
-              <h2 className="text-xl sm:text-2xl font-light text-white mt-1">
+              <p className="text-xs uppercase tracking-widest text-neutral-400">Winner</p>
+              <h2 className="font-doto text-xl sm:text-2xl mt-1">
                 {r.winnerNickname || "Unknown"}{" "}
-                <span className="font-mono font-semibold text-amber-200">{r.claimCode}</span>
+                <span className="font-doto text-[#D71921]">{r.claimCode}</span>
               </h2>
               <p className="text-xs text-slate-300 mt-1">
                 Choice:{" "}
@@ -562,7 +655,7 @@ export default function Host() {
                   if (d.ok) notify("Marked delivered");
                 })
               }
-              className="min-h-[48px] px-5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-sm font-semibold disabled:opacity-50 flex items-center justify-center gap-2"
+              className="min-h-[48px] px-5 shar-pill-on text-sm disabled:opacity-50 flex items-center justify-center gap-2"
             >
               <Check className="w-4 h-4" />
               {r.prizeDelivered ? "Delivered" : "Mark delivered"}
@@ -945,6 +1038,7 @@ export default function Host() {
                     <div className="flex items-center gap-3 text-xs tabular-nums shrink-0">
                       <span className="text-slate-300">{p.taps} taps</span>
                       <span className="text-amber-300">{p.coins} coins</span>
+                      <span className="text-white">{p.gems ?? 0} gems</span>
                     </div>
                   </div>
 

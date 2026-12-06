@@ -111,7 +111,11 @@ describe("Shar Polish Pass 3 end-to-end verification", () => {
 
     expect(SOUND_SLOT_KEYS).toContain("glass_tap");
     expect(SOUND_SLOT_KEYS).toContain("paint_dab");
-    expect(SOUND_SLOT_KEYS).toContain("shockwave_hit");
+    expect(SOUND_SLOT_KEYS).toContain("blast_hit");
+    expect(SOUND_SLOT_KEYS).toContain("sweep_activate");
+    expect(SOUND_SLOT_KEYS).toContain("secret_reveal");
+    expect(SOUND_SLOT_KEYS).toContain("gem_collected");
+    expect(SOUND_SLOT_KEYS).toContain("prize_draw");
     expect(SOUND_SLOT_KEYS).toContain("stamp_placed");
 
     const badAuth = await api("/api/strata/host/auth", {

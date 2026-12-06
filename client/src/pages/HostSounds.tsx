@@ -11,6 +11,11 @@ import {
   Volume2,
 } from "lucide-react";
 import { SOUND_SLOT_DEFS, type SoundSlotDef } from "@shared/strata";
+
+interface BundledSoundFile {
+  fileName: string;
+  audioUrl: string;
+}
 import { hostHeaders, setHostToken } from "@/strata/clientApi";
 import { soundEngine, type SoundSlotState } from "@/strata/soundEngine";
 
@@ -317,6 +322,31 @@ export default function HostSounds() {
 
                     {/* Variant List: Uploaded + Built-in */}
                     <div className="space-y-1.5">
+                      {(slot?.bundled ?? []).map((b: BundledSoundFile) => (
+                        <div
+                          key={b.audioUrl}
+                          className="rounded-xl bg-white/[0.04] border border-white/10 px-2.5 py-1.5 flex items-center justify-between gap-2"
+                        >
+                          <div className="min-w-0">
+                            <p className="text-xs text-slate-100 truncate">{b.fileName}</p>
+                            <p className="text-[10px] text-slate-500">Bundled</p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              soundEngine.unlock();
+                              soundEngine.setMuted(false);
+                              soundEngine.setSlotVolume(def.key, vol);
+                              void soundEngine.playBundledFile(def.key, b.audioUrl);
+                            }}
+                            aria-label={`Play ${b.fileName}`}
+                            className="w-8 h-8 rounded-lg bg-white/10 hover:bg-white/20 flex items-center justify-center text-white"
+                          >
+                            <Play className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      ))}
+
                       {uploadedVariants.map((v) => (
                         <div
                           key={v.id}
@@ -355,7 +385,9 @@ export default function HostSounds() {
                         </div>
                       ))}
 
-                      {Array.from({ length: def.builtinCount }).map((_, idx) => (
+                      {uploadedVariants.length === 0 &&
+                        (slot?.bundled?.length ?? 0) === 0 &&
+                        Array.from({ length: def.builtinCount }).map((_, idx) => (
                         <div
                           key={`builtin-${idx}`}
                           className="rounded-xl bg-white/[0.02] border border-white/5 px-2.5 py-1.5 flex items-center justify-between gap-2"

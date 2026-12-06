@@ -1,5 +1,7 @@
 import {
+  BUNDLED_SOUND_FILES,
   SOUND_SLOT_MAP,
+  bundledSoundUrls,
   isLoopSoundSlot,
   normalizeSoundSlotKey,
   type LayerKey,
@@ -17,6 +19,7 @@ export interface SoundSlotState {
   slotKey: string;
   volume: number;
   variants: SoundVariantMeta[];
+  bundled?: { fileName: string; audioUrl: string }[];
 }
 
 interface DecodedVariant {
@@ -76,7 +79,9 @@ class SharSoundEngine {
 
   private slotsMap = new Map<string, SoundSlotState>();
   private decodedCache = new Map<number, DecodedVariant>();
+  private decodedUrlCache = new Map<string, DecodedVariant>();
   private loadingPromises = new Map<number, Promise<DecodedVariant | null>>();
+  private loadingUrlPromises = new Map<string, Promise<DecodedVariant | null>>();
   private lastPickedBySlot = new Map<string, string>();
   private slotsLoaded = false;
 
@@ -254,6 +259,7 @@ class SharSoundEngine {
           slotKey: norm,
           volume: clamp(Number(slot.volume ?? 1), 0, 1.5),
           variants,
+          bundled: Array.isArray(slot.bundled) ? slot.bundled : [],
         });
       }
       Array.from(this.decodedCache.keys()).forEach((id) => {
@@ -266,6 +272,12 @@ class SharSoundEngine {
             void this.loadVariantBuffer(v, isLoop);
           }
         });
+        for (const [slotKey, files] of Object.entries(BUNDLED_SOUND_FILES)) {
+          const isLoop = isLoopSoundSlot(slotKey);
+          for (const file of files) {
+            void this.loadUrlBuffer(`/sounds/default/${file}`, isLoop, true);
+          }
+        }
       }
     } catch {
       // Fall back to procedural audio silently
@@ -305,6 +317,44 @@ class SharSoundEngine {
     })();
 
     this.loadingPromises.set(variant.id, promise);
+    return promise;
+  }
+
+  private async loadUrlBuffer(
+    url: string,
+    isLoop: boolean,
+    bundled: boolean
+  ): Promise<DecodedVariant | null> {
+    const cached = this.decodedUrlCache.get(url);
+    if (cached) return cached;
+    const inflight = this.loadingUrlPromises.get(url);
+    if (inflight) return inflight;
+    const ctx = this.ensureContext();
+    if (!ctx) return null;
+
+    const promise = (async (): Promise<DecodedVariant | null> => {
+      try {
+        const res = await fetch(url);
+        if (!res.ok) return null;
+        const arr = await res.arrayBuffer();
+        const decoded = await ctx.decodeAudioData(arr.slice(0));
+        // Bundled Mirelo files are pre-normalised: tiny gain only.
+        let normGain = 1;
+        if (!bundled) {
+          const rms = measureBufferRms(decoded);
+          const targetRms = isLoop ? TARGET_LOOP_RMS : TARGET_ONESHOT_RMS;
+          normGain = clamp(targetRms / Math.max(0.002, rms), 0.12, 4.5);
+        }
+        const entry: DecodedVariant = { buffer: decoded, normGain };
+        this.decodedUrlCache.set(url, entry);
+        return entry;
+      } catch {
+        return null;
+      } finally {
+        this.loadingUrlPromises.delete(url);
+      }
+    })();
+    this.loadingUrlPromises.set(url, promise);
     return promise;
   }
 
@@ -361,6 +411,16 @@ class SharSoundEngine {
     this.playDecodedOneShot(decoded, this.getSlotVolume(norm), 1.0, 1.0);
   }
 
+  public async playBundledFile(slotKey: string, audioUrl: string) {
+    const norm = normalizeSoundSlotKey(slotKey);
+    const ctx = this.unlock();
+    if (!ctx) return;
+    if (ctx.state === "suspended") await ctx.resume().catch(() => {});
+    const decoded = await this.loadUrlBuffer(audioUrl, isLoopSoundSlot(norm), true);
+    if (!decoded) return;
+    this.playDecodedOneShot(decoded, this.getSlotVolume(norm), 1.0, 1.0);
+  }
+
   public playBuiltinVariant(slotKey: string, variantIdx: number) {
     const norm = normalizeSoundSlotKey(slotKey);
     const ctx = this.unlock();
@@ -391,6 +451,23 @@ class SharSoundEngine {
         return;
       }
       void this.loadVariantBuffer(picked.meta, isLoop).then((dec) => {
+        if (dec) this.playDecodedOneShot(dec, slotVol, pitch, jitter);
+      });
+      return;
+    }
+
+    const bundledUrls = bundledSoundUrls(norm);
+    if (bundledUrls.length > 0) {
+      const picked = this.pickNonRepeating(
+        norm,
+        bundledUrls.map((audioUrl) => ({ id: `bundled:${audioUrl}`, audioUrl }))
+      );
+      const cached = this.decodedUrlCache.get(picked.audioUrl);
+      if (cached) {
+        this.playDecodedOneShot(cached, slotVol, pitch, jitter);
+        return;
+      }
+      void this.loadUrlBuffer(picked.audioUrl, isLoop, true).then((dec) => {
         if (dec) this.playDecodedOneShot(dec, slotVol, pitch, jitter);
       });
       return;
@@ -501,6 +578,21 @@ class SharSoundEngine {
       };
     };
 
+    const startCrossfaded = (buffer: AudioBuffer, normGain: number) => {
+      if (!this.brushActive || token !== this.brushToken || this.muted || !this.ctx || !this.masterGain) {
+        return;
+      }
+      if (this.brushStopper) {
+        this.brushStopper();
+        this.brushStopper = null;
+      }
+      const slotG = this.ctx.createGain();
+      slotG.gain.value = clamp(normGain * slotVol * 0.72, 0.001, 2.0);
+      slotG.connect(this.masterGain);
+      this.brushGainNode = slotG;
+      this.brushStopper = this.startCrossfadeLoop(buffer, slotG);
+    };
+
     if (uploaded.length > 0) {
       const picked = this.pickNonRepeating(
         "paint_dab",
@@ -508,12 +600,21 @@ class SharSoundEngine {
       );
       const cached = this.decodedCache.get(picked.meta.id);
       if (cached) {
-        startWithBuffer(cached.buffer, cached.normGain);
+        startCrossfaded(cached.buffer, cached.normGain);
         return;
       }
       void this.loadVariantBuffer(picked.meta, true).then((dec) => {
-        if (dec) startWithBuffer(dec.buffer, dec.normGain);
-        else if (this.brushLoopBuffer) startWithBuffer(this.brushLoopBuffer, 1.0);
+        if (dec) startCrossfaded(dec.buffer, dec.normGain);
+        else if (this.brushLoopBuffer) startCrossfaded(this.brushLoopBuffer, 1.0);
+      });
+      return;
+    }
+
+    const bundled = bundledSoundUrls("paint_dab");
+    if (bundled.length > 0) {
+      void this.loadUrlBuffer(bundled[0], true, true).then((dec) => {
+        if (dec) startCrossfaded(dec.buffer, dec.normGain);
+        else if (this.brushLoopBuffer) startCrossfaded(this.brushLoopBuffer, 1.0);
       });
       return;
     }
@@ -521,6 +622,67 @@ class SharSoundEngine {
     if (this.brushLoopBuffer) {
       startWithBuffer(this.brushLoopBuffer, 1.0);
     }
+  }
+
+  private startCrossfadeLoop(buffer: AudioBuffer, dest: AudioNode): () => void {
+    const ctx = this.ctx;
+    if (!ctx) return () => {};
+    const xfade = 0.05;
+    const dur = Math.max(buffer.duration, xfade * 2 + 0.05);
+    let stopped = false;
+    let timer: number | null = null;
+    let nextAt = ctx.currentTime;
+    const sources: AudioBufferSourceNode[] = [];
+    const gains: GainNode[] = [];
+
+    const spawn = () => {
+      if (stopped || !this.ctx) return;
+      const src = this.ctx.createBufferSource();
+      src.buffer = buffer;
+      const g = this.ctx.createGain();
+      const t = Math.max(this.ctx.currentTime, nextAt);
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.linearRampToValueAtTime(1, t + xfade);
+      const fadeOutAt = t + dur - xfade;
+      g.gain.setValueAtTime(1, Math.max(t + xfade, fadeOutAt));
+      g.gain.linearRampToValueAtTime(0.0001, t + dur);
+      src.connect(g);
+      g.connect(dest);
+      src.start(t);
+      try {
+        src.stop(t + dur + 0.02);
+      } catch {
+        // ignore
+      }
+      sources.push(src);
+      gains.push(g);
+      nextAt = t + dur - xfade;
+      const waitMs = Math.max(20, (nextAt - this.ctx.currentTime - 0.03) * 1000);
+      timer = window.setTimeout(spawn, waitMs);
+    };
+    spawn();
+
+    return () => {
+      stopped = true;
+      if (timer) window.clearTimeout(timer);
+      const t = this.ctx?.currentTime ?? 0;
+      for (const g of gains) {
+        try {
+          g.gain.cancelScheduledValues(t);
+          g.gain.setValueAtTime(Math.max(0.0001, g.gain.value), t);
+          g.gain.linearRampToValueAtTime(0.0001, t + 0.08);
+        } catch {
+          // ignore
+        }
+      }
+      for (const src of sources) {
+        try {
+          src.stop(t + 0.1);
+        } catch {
+          // ignore
+        }
+      }
+    };
   }
 
   // ============================================================================
@@ -553,44 +715,46 @@ class SharSoundEngine {
     const slotVol = this.getSlotVolume(slotKey);
     const uploaded = this.slotsMap.get(slotKey)?.variants ?? [];
 
+    const startFileLoop = (buffer: AudioBuffer, normGain: number) => {
+      if (this.currentAmbientLayer !== layer || this.muted || !this.ctx || !this.masterGain) return;
+      this.stopAmbient();
+      const now = this.ctx.currentTime;
+      const normG = this.ctx.createGain();
+      normG.gain.value = normGain;
+      const slotG = this.ctx.createGain();
+      slotG.gain.setValueAtTime(0.0001, now);
+      slotG.gain.linearRampToValueAtTime(slotVol, now + 0.6);
+      normG.connect(slotG);
+      slotG.connect(this.masterGain);
+      this.ambientGainNode = slotG;
+      const stopLoop = this.startCrossfadeLoop(buffer, normG);
+      this.ambientStopper = () => {
+        try {
+          const t = this.ctx?.currentTime ?? 0;
+          slotG.gain.cancelScheduledValues(t);
+          slotG.gain.linearRampToValueAtTime(0.0001, t + 0.35);
+        } catch {
+          // ignore
+        }
+        stopLoop();
+      };
+    };
+
     if (uploaded.length > 0) {
       const picked = this.pickNonRepeating(
         slotKey,
         uploaded.map((v) => ({ id: `up:${v.id}`, meta: v }))
       );
       void this.loadVariantBuffer(picked.meta, true).then((dec) => {
-        if (!dec || this.currentAmbientLayer !== layer || this.muted || !this.ctx || !this.masterGain) {
-          return;
-        }
-        this.stopAmbient();
-        const now = this.ctx.currentTime;
-        const src = this.ctx.createBufferSource();
-        src.buffer = dec.buffer;
-        src.loop = true;
+        if (dec) startFileLoop(dec.buffer, dec.normGain);
+      });
+      return;
+    }
 
-        const normG = this.ctx.createGain();
-        normG.gain.value = dec.normGain;
-
-        const slotG = this.ctx.createGain();
-        slotG.gain.setValueAtTime(0.0001, now);
-        slotG.gain.linearRampToValueAtTime(slotVol, now + 0.6);
-
-        src.connect(normG);
-        normG.connect(slotG);
-        slotG.connect(this.masterGain);
-        src.start(now);
-
-        this.ambientGainNode = slotG;
-        this.ambientStopper = () => {
-          try {
-            const t = this.ctx?.currentTime ?? 0;
-            slotG.gain.cancelScheduledValues(t);
-            slotG.gain.linearRampToValueAtTime(0.0001, t + 0.35);
-            src.stop(t + 0.4);
-          } catch {
-            // ignore
-          }
-        };
+    const bundled = bundledSoundUrls(slotKey);
+    if (bundled.length > 0) {
+      void this.loadUrlBuffer(bundled[0], true, true).then((dec) => {
+        if (dec) startFileLoop(dec.buffer, dec.normGain);
       });
       return;
     }
@@ -1016,7 +1180,7 @@ class SharSoundEngine {
       return;
     }
 
-    if (slotKey === "shockwave_hit") {
+    if (slotKey === "shockwave_hit" || slotKey === "blast_hit") {
       this.burstNoise(ctx, dest, 480 * p, 0.25, 0.26 * vol);
       const osc = ctx.createOscillator();
       osc.type = "sawtooth";
@@ -1036,7 +1200,7 @@ class SharSoundEngine {
       return;
     }
 
-    if (slotKey === "chisel_activate") {
+    if (slotKey === "chisel_activate" || slotKey === "sweep_activate") {
       const osc = ctx.createOscillator();
       osc.type = "triangle";
       osc.frequency.setValueAtTime(760 * p, now);
@@ -1082,7 +1246,17 @@ class SharSoundEngine {
       return;
     }
 
-    if (slotKey === "workshop_success" || slotKey === "kind_link_opened" || slotKey === "powerup_buy") {
+    if (
+      slotKey === "workshop_success" ||
+      slotKey === "kind_link_opened" ||
+      slotKey === "shar_link_opened" ||
+      slotKey === "powerup_buy" ||
+      slotKey === "refuel_success" ||
+      slotKey === "secret_reveal" ||
+      slotKey === "gem_collected" ||
+      slotKey === "prize_draw" ||
+      slotKey === "prize_winner"
+    ) {
       const chord = slotKey === "powerup_buy" ? [440, 554.37, 659.25] : [523.25, 659.25, 783.99];
       chord.forEach((f, idx) => {
         const osc = ctx.createOscillator();

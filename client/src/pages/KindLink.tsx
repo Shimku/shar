@@ -30,7 +30,7 @@ export default function KindLink() {
           setSenderNickname(d.senderNickname || "A friend");
           if (!openedSoundPlayedRef.current && soundEngine.isRunning()) {
             openedSoundPlayedRef.current = true;
-            soundEngine.playUiEvent("kind_link_opened");
+            soundEngine.playUiEvent("shar_link_opened");
           }
         } else {
           setError(d.error || "Link unavailable");
@@ -57,7 +57,7 @@ export default function KindLink() {
       }
       if (!openedSoundPlayedRef.current) {
         openedSoundPlayedRef.current = true;
-        soundEngine.playUiEvent("kind_link_opened");
+        soundEngine.playUiEvent("shar_link_opened");
       }
       setClaimed(true);
       window.setTimeout(() => navigate("/"), 1000);

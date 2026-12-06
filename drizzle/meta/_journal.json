@@ -36,6 +36,13 @@
       "when": 1796574300000,
       "tag": "0004_demo_controls",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "5",
+      "when": 1796578000000,
+      "tag": "0005_secret_gems_prize",
+      "breakpoints": true
     }
   ]
 }

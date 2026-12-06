@@ -8,6 +8,7 @@ import {
   parseDemoSize,
   parseSimSpeed,
   pickDemoLayerTiles,
+  pickWeightedWinner,
   simSpeedFromTapRate,
   tapRateFromSpeed,
 } from "../shared/strata";
@@ -36,5 +37,25 @@ describe("demo size and sync helpers", () => {
     expect(metal).toBe(0);
     expect(countTilesLeft(hp, DEMO_SIZE_PRESETS.small.coreMaxHp, 0)).toBe(glass);
     expect(pickDemoLayerTiles(0, 42).length).toBe(42);
+  });
+
+  it("weights prize tickets by gems, then taps, and prefers humans", () => {
+    const gemWinner = pickWeightedWinner([
+      { gems: 3, taps: 1, isSim: false, id: "a" },
+      { gems: 0, taps: 90, isSim: false, id: "b" },
+    ]);
+    expect(gemWinner?.id).toBe("a");
+
+    const tapWinner = pickWeightedWinner([
+      { gems: 0, taps: 2, isSim: false, id: "c" },
+      { gems: 0, taps: 0, isSim: false, id: "d" },
+    ]);
+    expect(tapWinner?.id).toBe("c");
+
+    const humanWinner = pickWeightedWinner([
+      { gems: 5, taps: 1, isSim: true, id: "bot" },
+      { gems: 1, taps: 1, isSim: false, id: "human" },
+    ]);
+    expect(humanWinner?.id).toBe("human");
   });
 });

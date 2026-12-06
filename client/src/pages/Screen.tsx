@@ -12,6 +12,8 @@ import {
   createInitialCellHp,
   formatGbpSymbol,
   type DrawStrokeItem,
+  type LastSecretReveal,
+  type PublicSecretTile,
 } from "@shared/strata";
 import {
   SphereCanvas,
@@ -42,6 +44,8 @@ interface ScreenState {
       prizeChoice: string | null;
       prizeDelivered: boolean;
     } | null;
+    prizeDrawStartedAt?: number;
+    prizeDraw?: { startedAt: number; active: boolean } | null;
   };
   charityTotalPence: number;
   screen: {
@@ -62,6 +66,8 @@ export default function Screen() {
   const prevLayerRef = useRef<number>(0);
   const revealedRoundIdRef = useRef<number>(0);
   const seenRemoteTaps = useRef(new Set<string>());
+  const lastRevealAtRef = useRef(0);
+  const prizeDrawSeenRef = useRef(0);
 
   const [state, setState] = useState<ScreenState | null>(null);
   const [layerRemaining, setLayerRemaining] = useState(SHELL_LAYERS[0].cellCount);
@@ -70,6 +76,7 @@ export default function Screen() {
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [showCoreCinematic, setShowCoreCinematic] = useState(false);
   const [reconnecting, setReconnecting] = useState(false);
+  const [secretReveal, setSecretReveal] = useState<LastSecretReveal | null>(null);
   const [reducedMotion] = useState<boolean>(() => {
     const stored = getStoredPrefs().reducedMotion;
     if (stored) return true;
@@ -164,6 +171,30 @@ export default function Screen() {
 
         if (Array.isArray(data.activeStamps)) {
           activeStampsRef.current = data.activeStamps as ActiveStampInfo[];
+        }
+        const secrets = Array.isArray(data.secrets) ? (data.secrets as PublicSecretTile[]) : [];
+        if (secrets.length > 0) {
+          const extra: ActiveStampInfo[] = secrets.map((s) => ({
+            id: -200000 - s.cellIndex,
+            cellIndex: s.cellIndex,
+            layerIndex: s.layerIndex,
+            nickname: s.finderNickname || "Secret",
+            imageUrl: s.memeUrl,
+          }));
+          activeStampsRef.current = [...activeStampsRef.current, ...extra];
+        }
+        const reveal = data.lastSecretReveal as LastSecretReveal | null | undefined;
+        if (reveal && reveal.at > lastRevealAtRef.current) {
+          lastRevealAtRef.current = reveal.at;
+          setSecretReveal(reveal);
+          if (soundEnabled) soundEngine.playUiEvent("secret_reveal");
+          window.setTimeout(() => setSecretReveal(null), 2200);
+        }
+        const drawAt =
+          Number(r.prizeDrawStartedAt || 0) || Number(r.prizeDraw?.startedAt || 0);
+        if (drawAt > 0 && prizeDrawSeenRef.current !== drawAt) {
+          prizeDrawSeenRef.current = drawAt;
+          if (soundEnabled) soundEngine.playUiEvent("prize_draw");
         }
 
         if (
@@ -334,11 +365,23 @@ export default function Screen() {
 
       {showCoreCinematic && <div className="fixed inset-0 z-40 pointer-events-none bg-white/80" />}
 
+      {secretReveal && (
+        <div className="pointer-events-none absolute inset-0 z-30 flex flex-col items-center justify-center gap-4 bg-black/70">
+          <img
+            src={secretReveal.memeUrl}
+            alt=""
+            className="w-56 h-56 object-cover rounded-2xl border border-white"
+          />
+          <p className="font-doto text-2xl">{secretReveal.finderNickname} found a secret</p>
+        </div>
+      )}
+
       {!showCoreCinematic && state?.round.status === "completed" && state.round.winner && (
         <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/80">
           <div className="text-center px-10">
-            <p className="font-doto text-6xl">{state.round.winner.nickname || "Winner"}</p>
-            <p className="mt-4 text-sm">Core reached</p>
+            <p className="text-xs uppercase tracking-widest text-neutral-400">Prize</p>
+            <p className="font-doto text-6xl mt-3">{state.round.winner.nickname || "Winner"}</p>
+            <p className="mt-4 text-sm">Find Nikita for your prize.</p>
           </div>
         </div>
       )}

@@ -73,6 +73,7 @@
 
 .font-doto {
   font-family: "Doto", "Space Grotesk", sans-serif;
+  font-weight: 700;
   font-variant-numeric: tabular-nums;
 }
 
@@ -175,4 +176,19 @@
 
 .shar-ink-fill-empty {
   background: #d71921;
+}
+
+@keyframes gemFly {
+  0% {
+    opacity: 1;
+    transform: translate(-50%, -50%) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(120px, -220px) scale(0.4);
+  }
+}
+
+.gem-fly {
+  animation: gemFly 0.7s ease-in forwards;
 }
