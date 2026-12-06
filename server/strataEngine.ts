@@ -149,8 +149,8 @@ async function listMemePoolUrls(db: Awaited<ReturnType<typeof requireDb>>): Prom
       .select({ publicUrl: strataMemes.publicUrl })
       .from(strataMemes)
       .orderBy(asc(strataMemes.id));
-    const urls = rows.map((r) => r.publicUrl).filter(Boolean);
-    return urls.length > 0 ? urls : [...PLACEHOLDER_MEME_URLS];
+    const uploaded = rows.map((r) => r.publicUrl).filter(Boolean);
+    return [...PLACEHOLDER_MEME_URLS, ...uploaded];
   } catch {
     return [...PLACEHOLDER_MEME_URLS];
   }
@@ -3746,7 +3746,7 @@ export async function listHostMemes() {
     placeholders: PLACEHOLDER_MEME_URLS.map((url, i) => ({
       id: -(i + 1),
       publicUrl: url,
-      fileName: url.split("/").pop() || `placeholder-${i + 1}.svg`,
+      fileName: url.split("/").pop() || `meme-${i + 1}.webp`,
       placeholder: true,
     })),
     uploaded: uploaded.map((m) => ({ ...m, placeholder: false })),

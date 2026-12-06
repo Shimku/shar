@@ -439,12 +439,9 @@ export const SECRET_BREAK_TAPS = 3;
 export const DEFAULT_PRIZE_TEXT = "a beer or anything from the Corgi Café menu";
 export const PRIZE_LINE = "Prize: a beer or anything from the Corgi Café menu";
 export const PLACEHOLDER_MEME_URLS = [
-  "/memes/placeholder-1.svg",
-  "/memes/placeholder-2.svg",
-  "/memes/placeholder-3.svg",
-  "/memes/placeholder-4.svg",
-  "/memes/placeholder-5.svg",
-  "/memes/placeholder-6.svg",
+  "/memes/watermelon-dog.webp",
+  "/memes/cat-tongue.webp",
+  "/memes/doge-pot.webp",
 ] as const;
 
 export interface SecretTileState {
