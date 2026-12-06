@@ -216,11 +216,68 @@ export const KIND_LINK_MAX_PER_HOUR = 5;
 export const CHECK_IN_REWARD_COINS = 20;
 export const CHECK_IN_COOLDOWN_MS = 180_000;
 export const CHECK_IN_PROMPTS = [
-  "Text someone you miss",
-  "Call your mum",
-  "Thank a friend",
-  "Drink some water",
+  "Text someone you miss.",
+  "Reply to that message you left on read.",
+  "Stop ghosting your friends.",
+  "Text your mum. She worries.",
+  "Call your dad. Just say hi.",
+  "Drink some water. Yes, now.",
+  "Stop scrolling memes for one minute.",
+  "Look out of a window.",
+  "Stand up and stretch.",
+  "Tell a friend their outfit is good.",
+  "Send your group chat a nice message.",
+  "Thank the person who made your coffee.",
+  "Compliment a stranger in this room.",
+  "Reply to the oldest unread message.",
+  "Put your phone down for 30 seconds.",
+  "Take three deep breaths.",
+  "High five the person next to you.",
+  "Tell someone you are proud of them.",
+  "Send a voice note instead of a text.",
+  "Ask someone how they are, and mean it.",
 ] as const;
+
+/** Next Check in prompt index; never repeats the previous one. */
+export function pickCheckInPromptIndex(previousIndex: number): number {
+  const n = CHECK_IN_PROMPTS.length;
+  if (n <= 1) return 0;
+  if (previousIndex < 0 || previousIndex >= n) {
+    return Math.floor(Math.random() * n);
+  }
+  const offset = 1 + Math.floor(Math.random() * (n - 1));
+  return (previousIndex + offset) % n;
+}
+
+/** Linear samples along a pointer segment, excluding the start point (already painted). */
+export function interpolatePointerSamples(
+  fromX: number,
+  fromY: number,
+  toX: number,
+  toY: number,
+  spacingPx = 6,
+  maxSteps = 20
+): { x: number; y: number }[] {
+  const dist = Math.hypot(toX - fromX, toY - fromY);
+  const steps = Math.max(1, Math.min(maxSteps, Math.ceil(dist / Math.max(1, spacingPx))));
+  const samples: { x: number; y: number }[] = [];
+  for (let s = 1; s <= steps; s++) {
+    const t = s / steps;
+    samples.push({
+      x: fromX + (toX - fromX) * t,
+      y: fromY + (toY - fromY) * t,
+    });
+  }
+  return samples;
+}
+
+export function shouldDrawInsteadOfRotate(opts: {
+  interactionMode: "play" | "draw" | "stamp";
+  rotateLock: boolean;
+  isRightOrShiftRotate: boolean;
+}): boolean {
+  return opts.interactionMode === "draw" && !opts.rotateLock && !opts.isRightOrShiftRotate;
+}
 
 export const SURGE_DURATION_MS = 20_000;
 export const SURGE_NEIGHBOUR_COUNT = 2;

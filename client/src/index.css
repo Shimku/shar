@@ -64,6 +64,10 @@
     font-family: "Space Grotesk", sans-serif;
     overscroll-behavior: none;
   }
+  canvas {
+    display: block;
+    touch-action: none;
+  }
   button:not(:disabled),
   [role="button"]:not([aria-disabled="true"]),
   a[href] {

@@ -3,6 +3,7 @@ import { Check, Coins, Share2, Timer, X } from "lucide-react";
 import {
   CHECK_IN_PROMPTS,
   CHECK_IN_REWARD_COINS,
+  pickCheckInPromptIndex,
   MINI_GAME_REWARD_COINS,
   POWERUPS,
   SHAR_LINK_REWARD_COINS,
@@ -89,7 +90,7 @@ export function WorkshopSheet({
   const submittingRef = useRef(false);
   const [checkInBusy, setCheckInBusy] = useState(false);
   const [checkInCooldown, setCheckInCooldown] = useState(0);
-  const [promptIdx, setPromptIdx] = useState(0);
+  const [promptIdx, setPromptIdx] = useState(() => pickCheckInPromptIndex(-1));
 
   useEffect(() => {
     setCooldownSec(Math.ceil(oddCooldownRemainingMs / 1000));
@@ -108,13 +109,9 @@ export function WorkshopSheet({
   }, [checkInCooldown > 0]);
 
   useEffect(() => {
-    if (!open) return;
-    const t = window.setInterval(
-      () => setPromptIdx((i) => (i + 1) % CHECK_IN_PROMPTS.length),
-      8000
-    );
-    return () => window.clearInterval(t);
-  }, [open]);
+    if (!open || tab !== "earn") return;
+    setPromptIdx((prev) => pickCheckInPromptIndex(prev));
+  }, [open, tab]);
 
   useEffect(() => {
     if (gamePhase !== "playing" || !gameData) return;
@@ -372,6 +369,7 @@ export function WorkshopSheet({
   };
 
   const handleCheckIn = async () => {
+    setPromptIdx((prev) => pickCheckInPromptIndex(prev));
     setCheckInBusy(true);
     soundEngine.playUiEvent("ui_tick");
     try {
