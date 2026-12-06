@@ -17,9 +17,10 @@ export interface LayerDef {
 }
 
 /**
- * 5 concentric seamless Goldberg polyhedron shells with spherical Lloyd
- * and area-equalising relaxation so hexagons and pentagons are near-uniform:
- * GP(5,0)=252, GP(5,1)=312, GP(6,0)=362, GP(6,1)=432, GP(6,1)=432 => 1,790 tiles total.
+ * 5 concentric classic Goldberg shells (dual of a subdivided icosahedron).
+ * No Lloyd or area-equalising relaxation: hexes stay symmetric.
+ * Tile ids/counts stay GP(5,0)=252, GP(5,1)=312, GP(6,0)=362, GP(6,1)=432, GP(6,1)=432 => 1,790.
+ * Radii sit just inside each other; shell thickness is ~1.5% of radius in the renderer.
  */
 export const SHELL_LAYERS: readonly LayerDef[] = [
   {
@@ -32,10 +33,10 @@ export const SHELL_LAYERS: readonly LayerDef[] = [
     startIndex: 0,
     radius: 2.32,
     baseHp: 1,
-    accentHex: "#7dd3fc",
-    bgCenter: "rgba(18, 62, 82, 0.72)",
-    bgEdge: "#060b11",
-    floorGlowHex: "#38bdf8",
+    accentHex: "#5ee0c8",
+    bgCenter: "rgba(12, 48, 52, 0.55)",
+    bgEdge: "#03080a",
+    floorGlowHex: "#2dd4bf",
   },
   {
     index: 1,
@@ -45,12 +46,12 @@ export const SHELL_LAYERS: readonly LayerDef[] = [
     gpB: 1,
     cellCount: 312,
     startIndex: 252,
-    radius: 2.05,
+    radius: 2.265,
     baseHp: 2,
     accentHex: "#dbeafe",
-    bgCenter: "rgba(38, 66, 98, 0.72)",
-    bgEdge: "#070c14",
-    floorGlowHex: "#bae6fd",
+    bgCenter: "rgba(28, 52, 82, 0.55)",
+    bgEdge: "#050910",
+    floorGlowHex: "#93c5fd",
   },
   {
     index: 2,
@@ -60,12 +61,12 @@ export const SHELL_LAYERS: readonly LayerDef[] = [
     gpB: 0,
     cellCount: 362,
     startIndex: 564,
-    radius: 1.78,
+    radius: 2.21,
     baseHp: 3,
-    accentHex: "#d6b892",
-    bgCenter: "rgba(68, 56, 44, 0.74)",
-    bgEdge: "#0b0907",
-    floorGlowHex: "#d6b892",
+    accentHex: "#d4a574",
+    bgCenter: "rgba(72, 42, 28, 0.58)",
+    bgEdge: "#0a0705",
+    floorGlowHex: "#c4854a",
   },
   {
     index: 3,
@@ -75,12 +76,12 @@ export const SHELL_LAYERS: readonly LayerDef[] = [
     gpB: 1,
     cellCount: 432,
     startIndex: 926,
-    radius: 1.51,
+    radius: 2.155,
     baseHp: 4,
-    accentHex: "#93c5fd",
-    bgCenter: "rgba(28, 46, 74, 0.76)",
-    bgEdge: "#060910",
-    floorGlowHex: "#60a5fa",
+    accentHex: "#e8b48a",
+    bgCenter: "rgba(58, 32, 20, 0.58)",
+    bgEdge: "#080605",
+    floorGlowHex: "#c47a4a",
   },
   {
     index: 4,
@@ -90,11 +91,11 @@ export const SHELL_LAYERS: readonly LayerDef[] = [
     gpB: 1,
     cellCount: 432,
     startIndex: 1358,
-    radius: 1.24,
+    radius: 2.10,
     baseHp: 5,
     accentHex: "#c084fc",
-    bgCenter: "rgba(54, 24, 92, 0.76)",
-    bgEdge: "#080510",
+    bgCenter: "rgba(48, 18, 78, 0.58)",
+    bgEdge: "#07040e",
     floorGlowHex: "#a855f7",
   },
 ] as const;
@@ -107,12 +108,12 @@ export const CORE_LAYER: LayerDef = {
   gpB: 0,
   cellCount: 1,
   startIndex: 1790,
-  radius: 0.62,
+  radius: 1.82,
   baseHp: 60,
   accentHex: "#fbbf24",
-  bgCenter: "rgba(92, 62, 16, 0.78)",
-  bgEdge: "#0b0804",
-  floorGlowHex: "#fbbf24",
+  bgCenter: "rgba(92, 52, 10, 0.62)",
+  bgEdge: "#0b0703",
+  floorGlowHex: "#f59e0b",
 };
 
 export const ALL_LAYERS: readonly LayerDef[] = [...SHELL_LAYERS, CORE_LAYER];
@@ -532,9 +533,9 @@ interface RawGoldbergMesh {
 const _rawGoldbergCache = new Map<string, RawGoldbergMesh>();
 
 /**
- * Deterministic seamless Goldberg polyhedron GP(a, b) with spherical Lloyd
- * relaxation followed by area-equalising dual vertex relaxation so hexagons
- * and pentagons have nearly identical area with strict convexity and zero gaps.
+ * Classic Goldberg polyhedron GP(a, b): dual of a geodesic icosahedron.
+ * Dual vertices are spherical circumcenters of the Delaunay triangles.
+ * No Lloyd relaxation and no area equalisation (those warped the hexes).
  */
 function buildRawGoldberg(a: number, b: number): RawGoldbergMesh {
   const key = `${a},${b}`;
@@ -736,10 +737,13 @@ function buildRawGoldberg(a: number, b: number): RawGoldbergMesh {
     neighbourSets[cIdx].add(bIdx);
   });
 
-  // Initial dual vertices & CCW corner ordering per face
-  const initialDual: Vec3[] = hull.map((tri) =>
-    vNorm(vAdd(vAdd(pts[tri.v[0]], pts[tri.v[1]]), pts[tri.v[2]]))
-  );
+  // Dual vertices: spherical circumcenters of the geodesic triangles (classic Goldberg).
+  const dual: Vec3[] = hull.map((tri) => {
+    const [i0, i1, i2] = tri.v;
+    let cc = vCross(vSub(pts[i1], pts[i0]), vSub(pts[i2], pts[i0]));
+    if (vDot(cc, pts[i0]) < 0) cc = [-cc[0], -cc[1], -cc[2]];
+    return vNorm(cc);
+  });
 
   const faceCorners: number[][] = pts.map((n, i) => {
     const ref: Vec3 = Math.abs(n[1]) > 0.9 ? [1, 0, 0] : [0, 1, 0];
@@ -747,94 +751,14 @@ function buildRawGoldberg(a: number, b: number): RawGoldbergMesh {
     const tV = vCross(n, tU);
     return incidentTris[i]
       .map((ti) => {
-        const rel = vSub(initialDual[ti], n);
+        const rel = vSub(dual[ti], n);
         return { ti, angle: Math.atan2(vDot(rel, tV), vDot(rel, tU)) };
       })
       .sort((x, y) => x.angle - y.angle)
       .map((x) => x.ti);
   });
 
-  // Stage 1: Spherical Lloyd relaxation (8 iterations using spherical circumcenters)
-  let sites: Vec3[] = pts.map((p) => [p[0], p[1], p[2]]);
-  let dual: Vec3[] = initialDual.map((v) => [v[0], v[1], v[2]]);
-
-  for (let iter = 0; iter < 8; iter++) {
-    for (let ti = 0; ti < hull.length; ti++) {
-      const [i0, i1, i2] = hull[ti].v;
-      let cc = vCross(vSub(sites[i1], sites[i0]), vSub(sites[i2], sites[i0]));
-      if (vDot(cc, sites[i0]) < 0) cc = [-cc[0], -cc[1], -cc[2]];
-      dual[ti] = vNorm(cc);
-    }
-    sites = sites.map((c, i) => {
-      const poly = faceCorners[i].map((ti) => dual[ti]);
-      const { centroid } = polyAreaAndCentroid(poly, c);
-      return vNorm([
-        c[0] * 0.2 + centroid[0] * 0.8,
-        c[1] * 0.2 + centroid[1] * 0.8,
-        c[2] * 0.2 + centroid[2] * 0.8,
-      ]);
-    });
-  }
-  for (let ti = 0; ti < hull.length; ti++) {
-    const [i0, i1, i2] = hull[ti].v;
-    let cc = vCross(vSub(sites[i1], sites[i0]), vSub(sites[i2], sites[i0]));
-    if (vDot(cc, sites[i0]) < 0) cc = [-cc[0], -cc[1], -cc[2]];
-    dual[ti] = vNorm(cc);
-  }
-
-  // Stage 2: Area-equalising dual vertex relaxation so hexagons & pentagons match in area
-  const dualNbrs: number[][] = Array.from({ length: hull.length }, () => []);
-  const edgeToTri = new Map<string, number>();
-  hull.forEach((tri, ti) => {
-    for (let e = 0; e < 3; e++) {
-      const u = tri.v[e];
-      const w = tri.v[(e + 1) % 3];
-      const eKey = u < w ? `${u},${w}` : `${w},${u}`;
-      const other = edgeToTri.get(eKey);
-      if (other !== undefined) {
-        dualNbrs[ti].push(other);
-        dualNbrs[other].push(ti);
-      } else {
-        edgeToTri.set(eKey, ti);
-      }
-    }
-  });
-
-  const targetArea = (4 * Math.PI) / sites.length;
-  for (let iter = 0; iter < 42; iter++) {
-    const areas = new Float64Array(sites.length);
-    for (let i = 0; i < sites.length; i++) {
-      const poly = faceCorners[i].map((ti) => dual[ti]);
-      const res = polyAreaAndCentroid(poly, sites[i]);
-      areas[i] = res.area;
-      sites[i] = res.centroid;
-    }
-    dual = dual.map((v, ti) => {
-      let fx = 0;
-      let fy = 0;
-      let fz = 0;
-      for (const fi of hull[ti].v) {
-        const relErr = (areas[fi] - targetArea) / targetArea;
-        const d = vSub(sites[fi], v);
-        const k = 0.26 * relErr;
-        fx += d[0] * k;
-        fy += d[1] * k;
-        fz += d[2] * k;
-      }
-      const nbrs = dualNbrs[ti];
-      if (nbrs.length === 3) {
-        const avgX = (dual[nbrs[0]][0] + dual[nbrs[1]][0] + dual[nbrs[2]][0]) / 3;
-        const avgY = (dual[nbrs[0]][1] + dual[nbrs[1]][1] + dual[nbrs[2]][1]) / 3;
-        const avgZ = (dual[nbrs[0]][2] + dual[nbrs[1]][2] + dual[nbrs[2]][2]) / 3;
-        fx += (avgX - v[0]) * 0.03;
-        fy += (avgY - v[1]) * 0.03;
-        fz += (avgZ - v[2]) * 0.03;
-      }
-      const rad = fx * v[0] + fy * v[1] + fz * v[2];
-      return vNorm([v[0] + fx - rad * v[0], v[1] + fy - rad * v[1], v[2] + fz - rad * v[2]]);
-    });
-  }
-
+  const sites: Vec3[] = pts.map((p) => [p[0], p[1], p[2]]);
   const polygons: Vec3[][] = [];
   for (let i = 0; i < sites.length; i++) {
     const poly = faceCorners[i].map((ti) => dual[ti]);
