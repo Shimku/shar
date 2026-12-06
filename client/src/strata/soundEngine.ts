@@ -1,4 +1,5 @@
 import {
+  BUNDLED_SOUND_BASE,
   BUNDLED_SOUND_FILES,
   SOUND_SLOT_MAP,
   bundledSoundUrls,
@@ -31,6 +32,10 @@ const TARGET_ONESHOT_RMS = 0.18;
 const LOOP_ATTENUATION_LINEAR = Math.pow(10, -8 / 20); // loops ~8 dB quieter than one-shots
 const TARGET_LOOP_RMS = TARGET_ONESHOT_RMS * LOOP_ATTENUATION_LINEAR;
 const MAX_SIMULTANEOUS_VOICES = 10;
+const MAX_BREAK_VOICES = 4;
+const BREAK_FROM_COLLAPSE_GAIN = 0.5;
+const BREAK_FROM_COLLAPSE_HOLD_SEC = 0.35;
+const BREAK_FROM_COLLAPSE_FADE_SEC = 0.05;
 
 function clamp(v: number, lo: number, hi: number): number {
   return Math.max(lo, Math.min(hi, v));
@@ -74,6 +79,7 @@ class SharSoundEngine {
   private brushLoopBuffer: AudioBuffer | null = null;
 
   private activeVoices = 0;
+  private activeBreakVoices = 0;
   private muted = false;
   private masterVolume = 0.85;
 
@@ -130,6 +136,8 @@ class SharSoundEngine {
 
       this.noiseBuffer = this.createNoiseBuffer(this.ctx);
       this.brushLoopBuffer = this.createBrushLoopBuffer(this.ctx);
+      // Slots metadata often arrives before the first gesture; decode now that ctx exists.
+      this.preloadSlotBuffers();
     }
     return this.ctx;
   }
@@ -175,8 +183,16 @@ class SharSoundEngine {
   public unlock(): AudioContext | null {
     const ctx = this.ensureContext();
     if (!ctx) return null;
+    const afterRunning = () => {
+      this.preloadSlotBuffers();
+      if (this.currentAmbientLayer && !this.muted && !this.ambientStopper) {
+        this.startAmbient(this.currentAmbientLayer);
+      }
+    };
     if (ctx.state === "suspended") {
-      ctx.resume().catch(() => {});
+      ctx.resume().then(afterRunning).catch(() => {});
+    } else {
+      afterRunning();
     }
     if (!this.slotsLoaded) {
       void this.refreshUploadedSlots();
@@ -244,43 +260,48 @@ class SharSoundEngine {
     this.slotsLoaded = true;
     try {
       const res = await fetch("/api/strata/sounds", { cache: "no-store" });
-      if (!res.ok) return;
-      const data = await res.json();
-      if (!data?.ok || !data.slots) return;
-
-      const validIds = new Set<number>();
-      this.slotsMap.clear();
-      for (const [k, raw] of Object.entries(data.slots)) {
-        const slot = raw as SoundSlotState;
-        const norm = normalizeSoundSlotKey(k);
-        const variants = Array.isArray(slot.variants) ? slot.variants : [];
-        for (const v of variants) validIds.add(v.id);
-        this.slotsMap.set(norm, {
-          slotKey: norm,
-          volume: clamp(Number(slot.volume ?? 1), 0, 1.5),
-          variants,
-          bundled: Array.isArray(slot.bundled) ? slot.bundled : [],
-        });
-      }
-      Array.from(this.decodedCache.keys()).forEach((id) => {
-        if (!validIds.has(id)) this.decodedCache.delete(id);
-      });
-      if (this.ctx) {
-        Array.from(this.slotsMap.values()).forEach((slot) => {
-          const isLoop = isLoopSoundSlot(slot.slotKey);
-          for (const v of slot.variants) {
-            void this.loadVariantBuffer(v, isLoop);
+      if (res.ok) {
+        const data = await res.json();
+        if (data?.ok && data.slots) {
+          const validIds = new Set<number>();
+          this.slotsMap.clear();
+          for (const [k, raw] of Object.entries(data.slots)) {
+            const slot = raw as SoundSlotState;
+            const norm = normalizeSoundSlotKey(k);
+            const variants = Array.isArray(slot.variants) ? slot.variants : [];
+            for (const v of variants) validIds.add(v.id);
+            this.slotsMap.set(norm, {
+              slotKey: norm,
+              volume: clamp(Number(slot.volume ?? 1), 0, 1.5),
+              variants,
+              bundled: Array.isArray(slot.bundled) ? slot.bundled : [],
+            });
           }
-        });
-        for (const [slotKey, files] of Object.entries(BUNDLED_SOUND_FILES)) {
-          const isLoop = isLoopSoundSlot(slotKey);
-          for (const file of files) {
-            void this.loadUrlBuffer(`/sounds/default/${file}`, isLoop, true);
-          }
+          Array.from(this.decodedCache.keys()).forEach((id) => {
+            if (!validIds.has(id)) this.decodedCache.delete(id);
+          });
         }
       }
     } catch {
-      // Fall back to procedural audio silently
+      // Fall back to bundled / procedural audio silently
+    }
+    this.preloadSlotBuffers();
+  }
+
+  /** Decode uploaded variants and bundled WAVs. No-op until AudioContext exists. */
+  private preloadSlotBuffers() {
+    if (!this.ctx) return;
+    Array.from(this.slotsMap.values()).forEach((slot) => {
+      const isLoop = isLoopSoundSlot(slot.slotKey);
+      for (const v of slot.variants) {
+        void this.loadVariantBuffer(v, isLoop);
+      }
+    });
+    for (const [slotKey, files] of Object.entries(BUNDLED_SOUND_FILES)) {
+      const isLoop = isLoopSoundSlot(slotKey);
+      for (const file of files) {
+        void this.loadUrlBuffer(`${BUNDLED_SOUND_BASE}/${file}`, isLoop, true);
+      }
     }
   }
 
@@ -299,6 +320,9 @@ class SharSoundEngine {
 
     const promise = (async (): Promise<DecodedVariant | null> => {
       try {
+        if (ctx.state === "suspended") {
+          await ctx.resume().catch(() => {});
+        }
         const res = await fetch(variant.audioUrl);
         if (!res.ok) return null;
         const arr = await res.arrayBuffer();
@@ -334,6 +358,9 @@ class SharSoundEngine {
 
     const promise = (async (): Promise<DecodedVariant | null> => {
       try {
+        if (ctx.state === "suspended") {
+          await ctx.resume().catch(() => {});
+        }
         const res = await fetch(url);
         if (!res.ok) return null;
         const arr = await res.arrayBuffer();
@@ -432,14 +459,52 @@ class SharSoundEngine {
     const norm = normalizeSoundSlotKey(slotKey);
     const ctx = this.unlock();
     if (!ctx || !this.masterGain || this.muted) return;
+    this.preloadSlotBuffers();
+    this.playSlotAudio(norm, this.getSlotVolume(norm), randomPitchJitter(), randomGainJitter());
+  }
 
+  /** Uploaded variants, then bundled WAVs, then procedural. Lazy-loads on cache miss. */
+  private playSlotAudio(
+    norm: string,
+    slotVol: number,
+    pitch: number,
+    jitter: number
+  ) {
     const slot = this.slotsMap.get(norm);
-    const slotVol = this.getSlotVolume(norm);
     const isLoop = isLoopSoundSlot(norm);
-    const pitch = randomPitchJitter();
-    const jitter = randomGainJitter();
-
     const uploaded = slot?.variants ?? [];
+
+    const playProcedural = () => {
+      if (this.playBreakFromCollapse(norm, slotVol, jitter)) return;
+      const builtinCount = Math.max(1, SOUND_SLOT_MAP[norm]?.builtinCount ?? 3);
+      const picked = this.pickNonRepeating(
+        norm,
+        Array.from({ length: builtinCount }, (_, i) => ({ id: `gen:${i}`, idx: i }))
+      );
+      this.playProceduralSlot(norm, picked.idx, slotVol, pitch, jitter);
+    };
+
+    const playBundled = () => {
+      const bundledUrls = bundledSoundUrls(norm);
+      if (bundledUrls.length === 0) {
+        playProcedural();
+        return;
+      }
+      const picked = this.pickNonRepeating(
+        norm,
+        bundledUrls.map((audioUrl) => ({ id: `bundled:${audioUrl}`, audioUrl }))
+      );
+      const cached = this.decodedUrlCache.get(picked.audioUrl);
+      if (cached) {
+        this.playDecodedOneShot(cached, slotVol, pitch, jitter);
+        return;
+      }
+      void this.loadUrlBuffer(picked.audioUrl, isLoop, true).then((dec) => {
+        if (dec) this.playDecodedOneShot(dec, slotVol, pitch, jitter);
+        else playProcedural();
+      });
+    };
+
     if (uploaded.length > 0) {
       const picked = this.pickNonRepeating(
         norm,
@@ -452,33 +517,97 @@ class SharSoundEngine {
       }
       void this.loadVariantBuffer(picked.meta, isLoop).then((dec) => {
         if (dec) this.playDecodedOneShot(dec, slotVol, pitch, jitter);
+        else playBundled();
       });
       return;
     }
 
-    const bundledUrls = bundledSoundUrls(norm);
-    if (bundledUrls.length > 0) {
-      const picked = this.pickNonRepeating(
-        norm,
-        bundledUrls.map((audioUrl) => ({ id: `bundled:${audioUrl}`, audioUrl }))
-      );
-      const cached = this.decodedUrlCache.get(picked.audioUrl);
-      if (cached) {
-        this.playDecodedOneShot(cached, slotVol, pitch, jitter);
+    playBundled();
+  }
+
+  /**
+   * Tile breaks have no bundled *_break.wav. Reuse that layer's collapse WAV,
+   * played shorter, lighter, and voice-capped so rapid breaks do not stack.
+   * Full layer collapse still uses playDecodedOneShot on the same file.
+   */
+  private playBreakFromCollapse(norm: string, slotVol: number, jitter: number): boolean {
+    if (!norm.endsWith("_break")) return false;
+    const collapseKey = `${norm.slice(0, -"_break".length)}_collapse`;
+    const urls = bundledSoundUrls(collapseKey);
+    if (urls.length === 0) return false;
+    if (this.activeBreakVoices >= MAX_BREAK_VOICES) return true;
+
+    const url = urls[0];
+    const cached = this.decodedUrlCache.get(url);
+    if (cached) {
+      this.playCollapseSnippetAsBreak(cached, slotVol, jitter, false);
+      return true;
+    }
+
+    this.activeBreakVoices++;
+    void this.loadUrlBuffer(url, false, true).then((dec) => {
+      if (!dec || this.muted) {
+        this.activeBreakVoices = Math.max(0, this.activeBreakVoices - 1);
+        if (!dec) {
+          this.playProceduralSlot(norm, 0, slotVol, 1.1 + Math.random() * 0.3, jitter);
+        }
         return;
       }
-      void this.loadUrlBuffer(picked.audioUrl, isLoop, true).then((dec) => {
-        if (dec) this.playDecodedOneShot(dec, slotVol, pitch, jitter);
-      });
+      this.playCollapseSnippetAsBreak(dec, slotVol, jitter, true);
+    });
+    return true;
+  }
+
+  private playCollapseSnippetAsBreak(
+    decoded: DecodedVariant,
+    slotVolume: number,
+    gainJitter: number,
+    alreadyCounted: boolean
+  ) {
+    const ctx = this.ensureContext();
+    if (!ctx || !this.masterGain || this.muted) {
+      if (alreadyCounted) this.activeBreakVoices = Math.max(0, this.activeBreakVoices - 1);
       return;
     }
+    if (!alreadyCounted) {
+      if (this.activeBreakVoices >= MAX_BREAK_VOICES) return;
+      this.activeBreakVoices++;
+    }
+    if (ctx.state === "suspended") ctx.resume().catch(() => {});
 
-    const builtinCount = Math.max(1, SOUND_SLOT_MAP[norm]?.builtinCount ?? 3);
-    const picked = this.pickNonRepeating(
-      norm,
-      Array.from({ length: builtinCount }, (_, i) => ({ id: `gen:${i}`, idx: i }))
+    const rate = 1.1 + Math.random() * 0.3;
+    const hold = BREAK_FROM_COLLAPSE_HOLD_SEC;
+    const fade = BREAK_FROM_COLLAPSE_FADE_SEC;
+    const now = ctx.currentTime;
+    const peak = clamp(
+      decoded.normGain * slotVolume * BREAK_FROM_COLLAPSE_GAIN * gainJitter,
+      0,
+      2.5
     );
-    this.playProceduralSlot(norm, picked.idx, slotVol, pitch, jitter);
+
+    const src = ctx.createBufferSource();
+    src.buffer = decoded.buffer;
+    src.playbackRate.value = rate;
+
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(Math.max(0.0001, peak), now);
+    g.gain.setValueAtTime(Math.max(0.0001, peak), now + Math.max(0, hold - fade));
+    g.gain.linearRampToValueAtTime(0.0001, now + hold);
+
+    src.connect(g);
+    g.connect(this.masterGain);
+    src.start(now);
+    try {
+      src.stop(now + hold + 0.02);
+    } catch {
+      // ignore
+    }
+
+    src.onended = () => {
+      this.activeBreakVoices = Math.max(0, this.activeBreakVoices - 1);
+      src.disconnect();
+      g.disconnect();
+    };
   }
 
   public playTap(layer: LayerKey) {
@@ -531,52 +660,11 @@ class SharSoundEngine {
     if (this.muted) return;
     const ctx = this.unlock();
     if (!ctx || !this.masterGain) return;
+    this.preloadSlotBuffers();
 
     const slot = this.slotsMap.get("paint_dab");
     const slotVol = this.getSlotVolume("paint_dab");
     const uploaded = slot?.variants ?? [];
-
-    const startWithBuffer = (buffer: AudioBuffer, normGain: number) => {
-      if (!this.brushActive || token !== this.brushToken || this.muted || !this.ctx || !this.masterGain) {
-        return;
-      }
-      if (this.brushStopper) {
-        this.brushStopper();
-        this.brushStopper = null;
-      }
-
-      const now = this.ctx.currentTime;
-      const src = this.ctx.createBufferSource();
-      src.buffer = buffer;
-      src.loop = true;
-      src.playbackRate.value = randomPitchJitter();
-
-      const lp = this.ctx.createBiquadFilter();
-      lp.type = "lowpass";
-      lp.frequency.value = 2600;
-
-      const g = this.ctx.createGain();
-      g.gain.setValueAtTime(0.0001, now);
-      g.gain.linearRampToValueAtTime(clamp(normGain * slotVol * 0.72, 0.001, 2.0), now + 0.06);
-
-      src.connect(lp);
-      lp.connect(g);
-      g.connect(this.masterGain);
-      src.start(now);
-
-      this.brushGainNode = g;
-      this.brushStopper = () => {
-        try {
-          const t = this.ctx?.currentTime ?? 0;
-          g.gain.cancelScheduledValues(t);
-          g.gain.setValueAtTime(Math.max(0.0001, g.gain.value), t);
-          g.gain.exponentialRampToValueAtTime(0.0001, t + 0.085);
-          src.stop(t + 0.1);
-        } catch {
-          // ignore
-        }
-      };
-    };
 
     const startCrossfaded = (buffer: AudioBuffer, normGain: number) => {
       if (!this.brushActive || token !== this.brushToken || this.muted || !this.ctx || !this.masterGain) {
@@ -593,6 +681,23 @@ class SharSoundEngine {
       this.brushStopper = this.startCrossfadeLoop(buffer, slotG);
     };
 
+    const startBundledBrush = () => {
+      const bundled = bundledSoundUrls("paint_dab");
+      if (bundled.length === 0) {
+        if (this.brushLoopBuffer) startCrossfaded(this.brushLoopBuffer, 1.0);
+        return;
+      }
+      const cachedBundled = this.decodedUrlCache.get(bundled[0]);
+      if (cachedBundled) {
+        startCrossfaded(cachedBundled.buffer, cachedBundled.normGain);
+        return;
+      }
+      void this.loadUrlBuffer(bundled[0], true, true).then((dec) => {
+        if (dec) startCrossfaded(dec.buffer, dec.normGain);
+        else if (this.brushLoopBuffer) startCrossfaded(this.brushLoopBuffer, 1.0);
+      });
+    };
+
     if (uploaded.length > 0) {
       const picked = this.pickNonRepeating(
         "paint_dab",
@@ -605,23 +710,12 @@ class SharSoundEngine {
       }
       void this.loadVariantBuffer(picked.meta, true).then((dec) => {
         if (dec) startCrossfaded(dec.buffer, dec.normGain);
-        else if (this.brushLoopBuffer) startCrossfaded(this.brushLoopBuffer, 1.0);
+        else startBundledBrush();
       });
       return;
     }
 
-    const bundled = bundledSoundUrls("paint_dab");
-    if (bundled.length > 0) {
-      void this.loadUrlBuffer(bundled[0], true, true).then((dec) => {
-        if (dec) startCrossfaded(dec.buffer, dec.normGain);
-        else if (this.brushLoopBuffer) startCrossfaded(this.brushLoopBuffer, 1.0);
-      });
-      return;
-    }
-
-    if (this.brushLoopBuffer) {
-      startWithBuffer(this.brushLoopBuffer, 1.0);
-    }
+    startBundledBrush();
   }
 
   private startCrossfadeLoop(buffer: AudioBuffer, dest: AudioNode): () => void {
@@ -709,7 +803,19 @@ class SharSoundEngine {
   private startAmbient(layer: LayerKey) {
     const ctx = this.ctx;
     if (!ctx || !this.masterGain || this.muted) return;
-    if (ctx.state === "suspended") return;
+    if (ctx.state === "suspended") {
+      ctx
+        .resume()
+        .then(() => {
+          if (this.ctx?.state === "running" && this.currentAmbientLayer === layer && !this.muted) {
+            this.startAmbient(layer);
+          }
+        })
+        .catch(() => {});
+      return;
+    }
+
+    this.preloadSlotBuffers();
 
     const slotKey = `${layer}_ambient_loop`;
     const slotVol = this.getSlotVolume(slotKey);
@@ -740,24 +846,47 @@ class SharSoundEngine {
       };
     };
 
+    const startBundled = (): boolean => {
+      const bundled = bundledSoundUrls(slotKey);
+      if (bundled.length === 0) return false;
+      const cached = this.decodedUrlCache.get(bundled[0]);
+      if (cached) {
+        startFileLoop(cached.buffer, cached.normGain);
+        return true;
+      }
+      void this.loadUrlBuffer(bundled[0], true, true).then((dec) => {
+        if (dec) startFileLoop(dec.buffer, dec.normGain);
+        else this.startProceduralAmbient(layer, slotVol);
+      });
+      return true;
+    };
+
     if (uploaded.length > 0) {
       const picked = this.pickNonRepeating(
         slotKey,
         uploaded.map((v) => ({ id: `up:${v.id}`, meta: v }))
       );
+      const cached = this.decodedCache.get(picked.meta.id);
+      if (cached) {
+        startFileLoop(cached.buffer, cached.normGain);
+        return;
+      }
       void this.loadVariantBuffer(picked.meta, true).then((dec) => {
         if (dec) startFileLoop(dec.buffer, dec.normGain);
+        else if (!startBundled()) this.startProceduralAmbient(layer, slotVol);
       });
       return;
     }
 
-    const bundled = bundledSoundUrls(slotKey);
-    if (bundled.length > 0) {
-      void this.loadUrlBuffer(bundled[0], true, true).then((dec) => {
-        if (dec) startFileLoop(dec.buffer, dec.normGain);
-      });
-      return;
-    }
+    if (startBundled()) return;
+
+    this.startProceduralAmbient(layer, slotVol);
+  }
+
+  private startProceduralAmbient(layer: LayerKey, slotVol: number) {
+    const ctx = this.ctx;
+    if (!ctx || !this.masterGain || this.muted) return;
+    if (this.currentAmbientLayer !== layer) return;
 
     const now = ctx.currentTime;
     const baseFreqs: Record<LayerKey, [number, number]> = {
@@ -769,6 +898,8 @@ class SharSoundEngine {
       core: [174.61, 261.63],
     };
     const [f1, f2] = baseFreqs[layer];
+
+    this.stopAmbient();
 
     const osc1 = ctx.createOscillator();
     const osc2 = ctx.createOscillator();
